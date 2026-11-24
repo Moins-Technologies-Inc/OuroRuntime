@@ -2,6 +2,12 @@
 
 use std::fmt;
 
+// `tracing-error` is active in debug builds and under feature `error-trace`; Cargo cannot
+// make a dependency optional on `cfg(debug_assertions)`, so reference it in release builds
+// to satisfy `[lints.cargo] unused_dependencies = "deny"` without runtime overhead.
+#[cfg(not(any(debug_assertions, feature = "error-trace")))]
+use tracing_error as _;
+
 use crate::{ApplyError, ExecError, InitError, JobError, RecvError, RunError};
 
 /// Dev-build error trace carrying a captured backtrace and tracing span trace.
