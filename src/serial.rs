@@ -2,8 +2,14 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::marker::PhantomData;
 use std::num::NonZeroUsize;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::init::process_state;
+use crate::reentrancy::AsyncWorkerGuard;
 
 /// Error returned by [`Serial::try_send`].
 #[derive(Debug, PartialEq, Eq)]
@@ -34,7 +40,6 @@ pub struct Batch<'q, M> {
 }
 
 impl<'q, M> Batch<'q, M> {
-    #[allow(dead_code)]
     pub(crate) fn new(items: &'q mut VecDeque<M>) -> Self {
         Self { items }
     }
@@ -98,37 +103,110 @@ impl<M> Iterator for BatchDrain<'_, M> {
 
 impl<M> ExactSizeIterator for BatchDrain<'_, M> {}
 
-/// Bounded FIFO serial queue executing one batch at a time on the elastic blocking pool.
-pub struct Serial<M> {
-    _marker: PhantomData<fn(M)>,
+trait BatchRunner<M>: Send {
+    fn run(&mut self, batch: &mut Batch<'_, M>);
 }
 
-impl<M> Drop for Serial<M> {
-    fn drop(&mut self) {}
+struct ClosureRunner<S, F> {
+    state: S,
+    on_batch: F,
+}
+
+impl<S, M, F> BatchRunner<M> for ClosureRunner<S, F>
+where
+    S: Send,
+    F: FnMut(&mut S, &mut Batch<'_, M>) + Send,
+{
+    fn run(&mut self, batch: &mut Batch<'_, M>) {
+        (self.on_batch)(&mut self.state, batch);
+    }
+}
+
+struct QueueState<M> {
+    items: VecDeque<M>,
+    scheduled: bool,
+    gone: bool,
+    closed: bool,
+    restarts_used: u8,
+    last_full_warn: Option<Instant>,
+}
+
+struct SerialInner<M> {
+    name: &'static str,
+    capacity: NonZeroUsize,
+    handle: tokio::runtime::Handle,
+    queue: Mutex<QueueState<M>>,
+    runner: Mutex<Option<Box<dyn BatchRunner<M>>>>,
+}
+
+struct SerialHandle<M> {
+    inner: Arc<SerialInner<M>>,
+}
+
+impl<M> Drop for SerialHandle<M> {
+    fn drop(&mut self) {
+        let should_drop_runner = {
+            let mut q = self
+                .inner
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.closed = true;
+            !q.scheduled
+        };
+        if should_drop_runner {
+            *self
+                .inner
+                .runner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+}
+
+/// Bounded FIFO serial queue executing one batch at a time on the elastic blocking pool.
+pub struct Serial<M> {
+    handle: Arc<SerialHandle<M>>,
 }
 
 impl<M> Clone for Serial<M> {
     fn clone(&self) -> Self {
         Self {
-            _marker: PhantomData,
+            handle: Arc::clone(&self.handle),
         }
     }
 }
 
+const FULL_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
 impl<M: Send + 'static> Serial<M> {
     pub(crate) fn spawn_new<S>(
-        _handle: tokio::runtime::Handle,
-        _name: &'static str,
-        _capacity: NonZeroUsize,
-        _state: S,
-        _on_batch: impl FnMut(&mut S, &mut Batch<'_, M>) + Send + 'static,
+        handle: tokio::runtime::Handle,
+        name: &'static str,
+        capacity: NonZeroUsize,
+        state: S,
+        on_batch: impl FnMut(&mut S, &mut Batch<'_, M>) + Send + 'static,
     ) -> Self
     where
         S: Send + 'static,
     {
-        // RED stub
+        let runner: Box<dyn BatchRunner<M>> = Box::new(ClosureRunner { state, on_batch });
+        let inner = Arc::new(SerialInner {
+            name,
+            capacity,
+            handle,
+            queue: Mutex::new(QueueState {
+                items: VecDeque::new(),
+                scheduled: false,
+                gone: false,
+                closed: false,
+                restarts_used: 0,
+                last_full_warn: None,
+            }),
+            runner: Mutex::new(Some(runner)),
+        });
         Self {
-            _marker: PhantomData,
+            handle: Arc::new(SerialHandle { inner }),
         }
     }
 
@@ -146,8 +224,47 @@ impl<M: Send + 'static> Serial<M> {
     /// serial.try_send(1_u32).unwrap();
     /// ```
     pub fn try_send(&self, msg: M) -> Result<(), SendError<M>> {
-        // RED stub
-        Err(SendError::Gone(msg))
+        let inner = &self.handle.inner;
+        let (need_schedule, should_warn_full) = {
+            let mut q = inner
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if q.gone {
+                return Err(SendError::Gone(msg));
+            }
+            if q.items.len() >= inner.capacity.get() {
+                let now = Instant::now();
+                let warn = q
+                    .last_full_warn
+                    .is_none_or(|prev| now.duration_since(prev) >= FULL_WARN_INTERVAL);
+                if warn {
+                    q.last_full_warn = Some(now);
+                }
+                drop(q);
+                if warn {
+                    tracing::warn!(
+                        queue = inner.name,
+                        capacity = inner.capacity.get(),
+                        "serial queue full"
+                    );
+                }
+                return Err(SendError::Full(msg));
+            }
+            q.items.push_back(msg);
+            let schedule = if q.scheduled {
+                false
+            } else {
+                q.scheduled = true;
+                true
+            };
+            (schedule, false)
+        };
+        let _ = should_warn_full;
+        if need_schedule {
+            schedule_batch(Arc::clone(inner));
+        }
+        Ok(())
     }
 
     /// Number of messages currently waiting in the queue.
@@ -155,14 +272,21 @@ impl<M: Send + 'static> Serial<M> {
     /// ```no_run
     /// # use std::num::NonZeroUsize;
     /// # let exec = ouro_runtime::exec().unwrap();
-    /// let serial = exec.serial("demo", NonZeroUsize::new(4).unwrap(), (), |_, batch| {
-    ///     for _ in batch.drain() {}
-    /// });
+    /// let serial: ouro_runtime::Serial<u32> =
+    ///     exec.serial("demo", NonZeroUsize::new(4).unwrap(), (), |_, batch| {
+    ///         for _ in batch.drain() {}
+    ///     });
     /// let _ = serial.len();
     /// ```
     #[must_use]
     pub fn len(&self) -> usize {
-        0
+        self.handle
+            .inner
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .items
+            .len()
     }
 
     /// Whether no messages are currently waiting in the queue.
@@ -170,13 +294,176 @@ impl<M: Send + 'static> Serial<M> {
     /// ```no_run
     /// # use std::num::NonZeroUsize;
     /// # let exec = ouro_runtime::exec().unwrap();
-    /// let serial = exec.serial("demo", NonZeroUsize::new(4).unwrap(), (), |_, batch| {
-    ///     for _ in batch.drain() {}
-    /// });
+    /// let serial: ouro_runtime::Serial<u32> =
+    ///     exec.serial("demo", NonZeroUsize::new(4).unwrap(), (), |_, batch| {
+    ///         for _ in batch.drain() {}
+    ///     });
     /// assert!(serial.is_empty());
     /// ```
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+fn schedule_batch<M: Send + 'static>(inner: Arc<SerialInner<M>>) {
+    let handle = inner.handle.clone();
+    drop(handle.spawn_blocking(move || run_serial_loop(inner)));
+}
+
+fn run_serial_loop<M: Send + 'static>(inner: Arc<SerialInner<M>>) {
+    let _worker_clear = AsyncWorkerGuard::enter(false);
+
+    loop {
+        let mut batch_items = {
+            let mut q = inner
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if q.items.is_empty() {
+                q.scheduled = false;
+                let drop_runner = q.closed;
+                drop(q);
+                if drop_runner {
+                    *inner
+                        .runner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                }
+                return;
+            }
+            std::mem::take(&mut q.items)
+        };
+
+        let Some(mut runner) = inner
+            .runner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
+            inner
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .scheduled = false;
+            return;
+        };
+
+        let initial_len = batch_items.len();
+        let start = Instant::now();
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let mut batch = Batch::new(&mut batch_items);
+            runner.run(&mut batch);
+        }));
+
+        match outcome {
+            Ok(()) => {
+                let drained = initial_len.saturating_sub(batch_items.len());
+                let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                tracing::debug!(
+                    queue = inner.name,
+                    messages = drained,
+                    elapsed_us,
+                    "serial batch processed"
+                );
+
+                // Put runner back BEFORE releasing `scheduled` so drop-of-last-handle
+                // always observes the runner if it sees `scheduled == false`.
+                *inner
+                    .runner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(runner);
+
+                let (keep_going, drop_runner) = {
+                    let mut q = inner
+                        .queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let new_arrived = !q.items.is_empty();
+                    while let Some(leftover) = batch_items.pop_back() {
+                        q.items.push_front(leftover);
+                    }
+                    let should_continue = !q.items.is_empty()
+                        && (drained > 0 || new_arrived)
+                        && !(q.closed && drained == 0);
+                    if should_continue {
+                        (true, false)
+                    } else {
+                        q.scheduled = false;
+                        (false, q.closed && q.items.is_empty())
+                    }
+                };
+
+                if drop_runner {
+                    *inner
+                        .runner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                }
+                if !keep_going {
+                    return;
+                }
+            }
+            Err(_) => {
+                tracing::error!(
+                    job = inner.name,
+                    kind = "serial",
+                    reason = "batch panicked",
+                    "serial batch panicked"
+                );
+                let max_restarts =
+                    process_state().map_or(1, |s| s.serial_restarts.load(Ordering::Relaxed));
+
+                let can_restart = {
+                    let mut q = inner
+                        .queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if q.restarts_used < max_restarts {
+                        q.restarts_used = q.restarts_used.saturating_add(1);
+                        true
+                    } else {
+                        q.gone = true;
+                        q.scheduled = false;
+                        q.items.clear();
+                        false
+                    }
+                };
+
+                if !can_restart {
+                    drop(runner);
+                    return;
+                }
+
+                // Restore runner before checking whether more items await.
+                *inner
+                    .runner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(runner);
+
+                let (keep_going, drop_runner) = {
+                    let mut q = inner
+                        .queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !q.items.is_empty() {
+                        (true, false)
+                    } else {
+                        q.scheduled = false;
+                        (false, q.closed)
+                    }
+                };
+
+                if drop_runner {
+                    *inner
+                        .runner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                }
+                if !keep_going {
+                    return;
+                }
+            }
+        }
     }
 }
