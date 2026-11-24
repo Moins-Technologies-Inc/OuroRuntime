@@ -1,16 +1,22 @@
 //! Keyed latest-value coalescing queue [`Coalescing`] and [`Producer`] (CORE-010, ruling R11).
 
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::future::Future;
 use std::hash::Hash;
-use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
+use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_core::Stream;
+use tokio::sync::Notify;
+use tokio::sync::futures::OwnedNotified;
 
+use crate::error::Trace;
 use crate::errors::RecvError;
+use crate::reentrancy::on_async_worker;
 
 /// Error returned by [`Producer::push`] when the [`Coalescing`] receiver has been dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,21 +42,75 @@ pub enum Item<K, V> {
     },
 }
 
+const OVERFLOW_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+struct QueueState<K, V> {
+    order: VecDeque<K>,
+    values: HashMap<K, V>,
+    dropped: u64,
+    producers: usize,
+    receiver_alive: bool,
+    last_overflow_warn: Option<Instant>,
+}
+
+struct Inner<K, V> {
+    capacity: NonZeroUsize,
+    state: Mutex<QueueState<K, V>>,
+    condvar: Condvar,
+    notify: Arc<Notify>,
+}
+
+impl<K: Eq + Hash + Clone, V> Inner<K, V> {
+    fn pop_locked(state: &mut QueueState<K, V>) -> Option<Item<K, V>> {
+        if state.dropped > 0 {
+            let dropped = std::mem::replace(&mut state.dropped, 0);
+            return Some(Item::Resync { dropped });
+        }
+        while let Some(key) = state.order.pop_front() {
+            if let Some(value) = state.values.remove(&key) {
+                return Some(Item::Value(key, value));
+            }
+        }
+        None
+    }
+}
+
 /// Sending half of a [`Coalescing`] queue; `Clone` and never blocks.
 pub struct Producer<K: Eq + Hash + Clone, V> {
-    _marker: PhantomData<(K, V)>,
+    inner: Arc<Inner<K, V>>,
 }
 
 impl<K: Eq + Hash + Clone, V> Clone for Producer<K, V> {
     fn clone(&self) -> Self {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.producers = state.producers.saturating_add(1);
+        drop(state);
         Self {
-            _marker: PhantomData,
+            inner: Arc::clone(&self.inner),
         }
     }
 }
 
 impl<K: Eq + Hash + Clone, V> Drop for Producer<K, V> {
-    fn drop(&mut self) {}
+    fn drop(&mut self) {
+        let last_producer = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.producers = state.producers.saturating_sub(1);
+            state.producers == 0
+        };
+        if last_producer {
+            self.inner.condvar.notify_all();
+            self.inner.notify.notify_waiters();
+        }
+    }
 }
 
 impl<K: Eq + Hash + Clone, V> Producer<K, V> {
@@ -60,61 +120,172 @@ impl<K: Eq + Hash + Clone, V> Producer<K, V> {
     /// FIFO position. If adding a new key would exceed `capacity`, the queue is cleared,
     /// `dropped` accumulates the cleared count, and `(key, value)` is enqueued.
     ///
-    /// ```no_run
+    /// ```
     /// use std::num::NonZeroUsize;
-    /// use ouro_runtime::queue::Coalescing;
+    /// use ouro_runtime::queue::{Coalescing, Item};
     /// let (tx, rx) = Coalescing::<&str, u32>::new(NonZeroUsize::new(4).unwrap());
     /// tx.push("k", 1).unwrap();
-    /// let _ = rx.try_recv();
+    /// tx.push("k", 2).unwrap();
+    /// assert_eq!(rx.try_recv(), Some(Item::Value("k", 2)));
     /// ```
     pub fn push(&self, key: K, value: V) -> Result<(), Gone<(K, V)>> {
-        // RED stub
-        Err(Gone((key, value)))
+        let warn_dropped = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.receiver_alive {
+                return Err(Gone((key, value)));
+            }
+
+            let mut warn_dropped = None;
+            if let Some(slot) = state.values.get_mut(&key) {
+                *slot = value;
+            } else {
+                if state.values.len() >= self.inner.capacity.get() {
+                    let cleared = u64::try_from(state.values.len()).unwrap_or(u64::MAX);
+                    state.dropped = state.dropped.saturating_add(cleared);
+                    state.order.clear();
+                    state.values.clear();
+
+                    let now = Instant::now();
+                    if state
+                        .last_overflow_warn
+                        .is_none_or(|prev| now.duration_since(prev) >= OVERFLOW_WARN_INTERVAL)
+                    {
+                        state.last_overflow_warn = Some(now);
+                        warn_dropped = Some(state.dropped);
+                    }
+                }
+                state.order.push_back(key.clone());
+                state.values.insert(key, value);
+            }
+            warn_dropped
+        };
+
+        if let Some(dropped) = warn_dropped {
+            tracing::warn!(dropped, "coalescing queue overflow");
+        }
+
+        self.inner.condvar.notify_one();
+        self.inner.notify.notify_one();
+        Ok(())
     }
 }
 
 /// Receiving half of a bounded keyed latest-value coalescing queue.
 pub struct Coalescing<K: Eq + Hash + Clone, V> {
-    _marker: PhantomData<(K, V)>,
+    inner: Arc<Inner<K, V>>,
 }
 
 impl<K: Eq + Hash + Clone, V> Drop for Coalescing<K, V> {
-    fn drop(&mut self) {}
+    fn drop(&mut self) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.receiver_alive = false;
+        state.order.clear();
+        state.values.clear();
+    }
 }
 
-struct StubStream<K, V>(PhantomData<(K, V)>);
+struct CoalescingStream<K: Eq + Hash + Clone, V> {
+    queue: Coalescing<K, V>,
+    notified: Option<Pin<Box<OwnedNotified>>>,
+}
 
-impl<K, V> Stream for StubStream<K, V> {
+impl<K: Eq + Hash + Clone, V> Stream for CoalescingStream<K, V> {
     type Item = Item<K, V>;
 
-    fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Poll::Ready(None)
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            {
+                let mut state = this
+                    .queue
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(item) = Inner::pop_locked(&mut state) {
+                    return Poll::Ready(Some(item));
+                }
+                if state.producers == 0 {
+                    return Poll::Ready(None);
+                }
+            }
+
+            if this.notified.is_none() {
+                let mut n = Box::pin(Arc::clone(&this.queue.inner.notify).notified_owned());
+                n.as_mut().enable();
+                {
+                    let mut state = this
+                        .queue
+                        .inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(item) = Inner::pop_locked(&mut state) {
+                        return Poll::Ready(Some(item));
+                    }
+                    if state.producers == 0 {
+                        return Poll::Ready(None);
+                    }
+                }
+                this.notified = Some(n);
+            }
+
+            if let Some(mut n) = this.notified.take() {
+                match n.as_mut().poll(cx) {
+                    Poll::Ready(()) => continue,
+                    Poll::Pending => {
+                        this.notified = Some(n);
+                        return Poll::Pending;
+                    }
+                }
+            }
+        }
     }
 }
 
 impl<K: Eq + Hash + Clone, V> Coalescing<K, V> {
     /// Create a new bounded coalescing queue with `capacity` distinct keys.
     ///
-    /// ```no_run
+    /// ```
     /// use std::num::NonZeroUsize;
     /// use ouro_runtime::queue::Coalescing;
-    /// let (_tx, _rx) = Coalescing::<u32, u32>::new(NonZeroUsize::new(16).unwrap());
+    /// let (_tx, rx) = Coalescing::<u32, u32>::new(NonZeroUsize::new(16).unwrap());
+    /// assert!(rx.try_recv().is_none());
     /// ```
     #[must_use]
-    pub fn new(_capacity: NonZeroUsize) -> (Producer<K, V>, Self) {
+    pub fn new(capacity: NonZeroUsize) -> (Producer<K, V>, Self) {
+        let inner = Arc::new(Inner {
+            capacity,
+            state: Mutex::new(QueueState {
+                order: VecDeque::new(),
+                values: HashMap::new(),
+                dropped: 0,
+                producers: 1,
+                receiver_alive: true,
+                last_overflow_warn: None,
+            }),
+            condvar: Condvar::new(),
+            notify: Arc::new(Notify::new()),
+        });
         (
             Producer {
-                _marker: PhantomData,
+                inner: Arc::clone(&inner),
             },
-            Self {
-                _marker: PhantomData,
-            },
+            Self { inner },
         )
     }
 
     /// Receive the next item immediately if one is ready.
     ///
-    /// ```no_run
+    /// ```
     /// use std::num::NonZeroUsize;
     /// use ouro_runtime::queue::Coalescing;
     /// let (_tx, rx) = Coalescing::<u32, u32>::new(NonZeroUsize::new(4).unwrap());
@@ -122,37 +293,116 @@ impl<K: Eq + Hash + Clone, V> Coalescing<K, V> {
     /// ```
     #[must_use]
     pub fn try_recv(&self) -> Option<Item<K, V>> {
-        None
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Inner::pop_locked(&mut state)
     }
 
     /// Block until an item arrives or every [`Producer`] is dropped.
     ///
     /// Returns [`RecvError::Reentrant`] when called on an async worker (ruling R10).
     ///
-    /// ```no_run
+    /// ```
     /// use std::num::NonZeroUsize;
-    /// use ouro_runtime::queue::Coalescing;
+    /// use ouro_runtime::queue::{Coalescing, Item};
     /// let (tx, rx) = Coalescing::<u32, u32>::new(NonZeroUsize::new(4).unwrap());
     /// tx.push(1, 2).unwrap();
-    /// let _ = rx.recv();
+    /// assert_eq!(rx.recv().unwrap(), Item::Value(1, 2));
     /// ```
+    #[track_caller]
     pub fn recv(&self) -> Result<Item<K, V>, RecvError> {
-        Err(RecvError::Closed)
+        if on_async_worker() {
+            let loc = std::panic::Location::caller();
+            let trace = Trace::capture();
+            tracing::error!(
+                role = "queue.recv",
+                location = %loc,
+                "reentrant blocking recv on async worker"
+            );
+            return Err(RecvError::Reentrant { trace });
+        }
+
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(item) = Inner::pop_locked(&mut state) {
+                return Ok(item);
+            }
+            if state.producers == 0 {
+                return Err(RecvError::Closed);
+            }
+            state = self
+                .inner
+                .condvar
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
     }
 
     /// Block until an item arrives, `timeout` elapses, or every [`Producer`] is dropped.
     ///
     /// Returns [`RecvError::Reentrant`] when called on an async worker (ruling R10).
     ///
-    /// ```no_run
+    /// ```
     /// use std::num::NonZeroUsize;
     /// use std::time::Duration;
+    /// use ouro_runtime::RecvError;
     /// use ouro_runtime::queue::Coalescing;
     /// let (_tx, rx) = Coalescing::<u32, u32>::new(NonZeroUsize::new(4).unwrap());
-    /// let _ = rx.recv_timeout(Duration::from_millis(1));
+    /// assert!(matches!(rx.recv_timeout(Duration::from_millis(1)), Err(RecvError::Timeout)));
     /// ```
-    pub fn recv_timeout(&self, _timeout: Duration) -> Result<Item<K, V>, RecvError> {
-        Err(RecvError::Timeout)
+    #[track_caller]
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<Item<K, V>, RecvError> {
+        if on_async_worker() {
+            let loc = std::panic::Location::caller();
+            let trace = Trace::capture();
+            tracing::error!(
+                role = "queue.recv_timeout",
+                location = %loc,
+                "reentrant blocking recv_timeout on async worker"
+            );
+            return Err(RecvError::Reentrant { trace });
+        }
+
+        let deadline = Instant::now() + timeout;
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(item) = Inner::pop_locked(&mut state) {
+                return Ok(item);
+            }
+            if state.producers == 0 {
+                return Err(RecvError::Closed);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(RecvError::Timeout);
+            }
+            let (next_state, wait_res) = self
+                .inner
+                .condvar
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = next_state;
+            if let Some(item) = Inner::pop_locked(&mut state) {
+                return Ok(item);
+            }
+            if state.producers == 0 {
+                return Err(RecvError::Closed);
+            }
+            if wait_res.timed_out() {
+                return Err(RecvError::Timeout);
+            }
+        }
     }
 
     /// Asynchronously wait for the next item, returning `None` when every [`Producer`]
@@ -168,12 +418,29 @@ impl<K: Eq + Hash + Clone, V> Coalescing<K, V> {
     /// }
     /// ```
     pub async fn next(&self) -> Option<Item<K, V>> {
-        None
+        loop {
+            let mut notified = Box::pin(Arc::clone(&self.inner.notify).notified_owned());
+            notified.as_mut().enable();
+            {
+                let mut state = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(item) = Inner::pop_locked(&mut state) {
+                    return Some(item);
+                }
+                if state.producers == 0 {
+                    return None;
+                }
+            }
+            notified.await;
+        }
     }
 
     /// Convert this receiver into a [`futures_core::Stream`] of [`Item`]s.
     ///
-    /// ```no_run
+    /// ```
     /// use std::num::NonZeroUsize;
     /// use ouro_runtime::queue::Coalescing;
     /// let (_tx, rx) = Coalescing::<u32, u32>::new(NonZeroUsize::new(4).unwrap());
@@ -184,6 +451,9 @@ impl<K: Eq + Hash + Clone, V> Coalescing<K, V> {
         K: Send + Sync + 'static,
         V: Send + 'static,
     {
-        StubStream(PhantomData)
+        CoalescingStream {
+            queue: self,
+            notified: None,
+        }
     }
 }

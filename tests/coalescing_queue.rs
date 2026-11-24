@@ -156,6 +156,10 @@ fn op_strategy() -> impl Strategy<Value = Op> {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig {
+        failure_persistence: None,
+        .. ProptestConfig::default()
+    })]
     #[test]
     fn coalescing_matches_reference_model(
         cap in 1_usize..=8,
