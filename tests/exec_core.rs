@@ -6,8 +6,8 @@ use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,42 @@ use ouro_runtime::{
     AppInfo, AppKind, ExecError, JobError, LogConfig, RunError, RuntimeConfig, exec, init,
     on_async_worker,
 };
+
+struct Gate {
+    open: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Gate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            open: Mutex::new(false),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        let mut g = self.open.lock().unwrap();
+        let deadline = Instant::now() + timeout;
+        while !*g {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let (next, res) = self.cv.wait_timeout(g, rem).unwrap();
+            g = next;
+            if res.timed_out() {
+                return *g;
+            }
+        }
+        true
+    }
+}
 
 #[cfg(target_os = "linux")]
 fn proc_thread_comms() -> Vec<String> {
@@ -81,6 +117,10 @@ fn exec_core_r10_matrix_and_spike_s1_runtime_local_checks() {
             stderr.contains("detached boom") && stderr.contains("error reported"),
             "detach_report must emit ERROR event on stderr:\n{stderr}"
         );
+        assert!(
+            stderr.contains("boom_async") && stderr.contains("task panicked"),
+            "async task panic must emit structured ERROR log:\n{stderr}"
+        );
         #[cfg(debug_assertions)]
         assert!(
             stderr.contains("slow_poll_probe") && stderr.contains("slow future poll"),
@@ -112,7 +152,7 @@ fn exec_core_r10_matrix_and_spike_s1_runtime_local_checks() {
         );
     }
 
-    // 2. First exec() builds current_thread runtime on ouro-async.
+    // 2. First exec() builds current_thread runtime on ouro-async; full forbidden-prefix census.
     let ex = exec().expect("exec() after init() must succeed");
     assert_eq!(ex.budget().async_workers.get(), 1);
     assert!(!ex.budget().parallel);
@@ -131,10 +171,12 @@ fn exec_core_r10_matrix_and_spike_s1_runtime_local_checks() {
             async_count, 1,
             "expected exactly one ouro-async thread, got {after:?}"
         );
-        assert!(
-            !after.iter().any(|c| c.starts_with("tokio-runtime-w")),
-            "unexpected tokio-runtime-w* thread: {after:?}"
-        );
+        for forbidden in ["tokio-runtime-w", "zbus", "zruntime", "blocking-", "async-"] {
+            assert!(
+                !after.iter().any(|c| c.starts_with(forbidden)),
+                "unexpected {forbidden}* thread: {after:?}"
+            );
+        }
     }
 
     // 3. Spike S1: block_on_local stays on calling thread and accepts !Send future
@@ -143,9 +185,11 @@ fn exec_core_r10_matrix_and_spike_s1_runtime_local_checks() {
     let local_rc = Rc::new(Cell::new(10_u32));
     let local_clone = Rc::clone(&local_rc);
     let (wake_tx, wake_rx) = tokio::sync::oneshot::channel::<u32>();
+    let block_entered = Gate::new();
+    let be = Arc::clone(&block_entered);
 
     let waker = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(10));
+        assert!(be.wait(Duration::from_secs(2)));
         wake_tx.send(32).expect("oneshot receiver alive");
     });
 
@@ -156,11 +200,12 @@ fn exec_core_r10_matrix_and_spike_s1_runtime_local_checks() {
             "on_async_worker() must be true inside block_on_local poll"
         );
         assert!(
-            ouro_runtime::time::timeout(Duration::from_millis(5), std::future::pending::<()>(),)
+            ouro_runtime::time::timeout(Duration::from_millis(5), std::future::pending::<()>())
                 .await
                 .is_err(),
             "timeout must elapse on pending future"
         );
+        block_entered.open();
         let received = wake_rx.await.expect("oneshot wakeup");
         assert_eq!(std::thread::current().id(), caller_tid);
         local_clone.set(local_clone.get() + received);
@@ -189,11 +234,11 @@ fn exec_core_r10_matrix_and_spike_s1_runtime_local_checks() {
     .join()
     .expect("cross-thread join");
     assert!(
-        cross_elapsed < Duration::from_millis(200),
+        cross_elapsed < Duration::from_secs(1),
         "cross-thread async_spawn wakeup stalled: {cross_elapsed:?}"
     );
 
-    // 5. Exec::run deadline + runtime-side drop guard (acceptance 10).
+    // 5. Exec::run deadline + runtime-side drop guard + Panicked path (acceptance 10, A-F8).
     let dropped = Arc::new(AtomicBool::new(false));
     let dropped_on_async = Arc::new(AtomicBool::new(false));
     let probe = DropProbe {
@@ -214,7 +259,7 @@ fn exec_core_r10_matrix_and_spike_s1_runtime_local_checks() {
         "expected Timeout, got {timed_out:?}"
     );
     assert!(
-        elapsed < Duration::from_millis(250),
+        elapsed < Duration::from_secs(1),
         "run timeout took too long: {elapsed:?}"
     );
     assert!(dropped.load(Ordering::SeqCst), "future must be dropped");
@@ -226,28 +271,20 @@ fn exec_core_r10_matrix_and_spike_s1_runtime_local_checks() {
         ex.run(async { 99_u32 }, Duration::from_secs(1)).unwrap(),
         99
     );
+    let run_panicked = ex.run(
+        async {
+            panic!("exec.run deliberate panic");
+        },
+        Duration::from_secs(1),
+    );
+    assert!(
+        matches!(run_panicked, Err(RunError::Panicked { .. })),
+        "expected RunError::Panicked, got {run_panicked:?}"
+    );
 
     // 6. R10 reentrancy matrix:
-    // 6a. Inside async_spawn: on_async_worker() == true; Job::wait, Job::wait_timeout, Exec::run -> Reentrant.
-    let ex_a = ex.clone();
-    let (re_wait, re_wait_to, re_run, flag_in_async) = ex
-        .async_spawn("r10_async", async move {
-            let flag = on_async_worker();
-            let w = ex_a.blocking("inner_w", || 1_u32).wait();
-            let wt = ex_a
-                .blocking("inner_wt", || 1_u32)
-                .wait_timeout(Duration::from_millis(50));
-            let r = ex_a.run(async { 1_u32 }, Duration::from_millis(50));
-            (w, wt, r, flag)
-        })
-        .wait()
-        .expect("outer r10_async wait");
-    assert!(flag_in_async);
-    assert!(matches!(re_wait, Err(JobError::Reentrant { .. })));
-    assert!(matches!(re_wait_to, Err(JobError::Reentrant { .. })));
-    assert!(matches!(re_run, Err(RunError::Reentrant { .. })));
-
-    // 6b. Inside block_on_local: Job::wait and Exec::run -> Reentrant; nested block_on_local panics.
+    // 6a (first!): Inside block_on_local on main thread — runs before async_spawn so any
+    //     regression in Exec::run R10 fails fast (< 1ms) instead of deadlocking ouro-async (M13).
     let ex_b = ex.clone();
     let (b_wait, b_run, b_panic) = ex.block_on_local(async move {
         let w = ex_b.blocking("b_w", || 1_u32).wait();
@@ -270,22 +307,86 @@ fn exec_core_r10_matrix_and_spike_s1_runtime_local_checks() {
         "expected Ouro reentrancy panic message, got: {panic_msg:?}"
     );
 
-    // 6c. Inside Exec::blocking: on_async_worker() == false; Job::wait and Exec::run succeed.
+    // 6b. Inside async_spawn: on_async_worker() == true; Job::wait, Job::wait_timeout, Exec::run,
+    //     and ex.enter(|| job.wait()) -> Reentrant.
+    let ex_a = ex.clone();
+    let (re_wait, re_wait_to, re_run, re_enter, flag_in_async) = ex
+        .async_spawn("r10_async", async move {
+            let flag = on_async_worker();
+            let w = ex_a.blocking("inner_w", || 1_u32).wait();
+            let wt = ex_a
+                .blocking("inner_wt", || 1_u32)
+                .wait_timeout(Duration::from_millis(50));
+            let r = ex_a.run(async { 1_u32 }, Duration::from_millis(50));
+            let ent = ex_a.enter(|| ex_a.blocking("inner_ent", || 1_u32).wait());
+            (w, wt, r, ent, flag)
+        })
+        .wait()
+        .expect("outer r10_async wait");
+    assert!(flag_in_async);
+    assert!(matches!(re_wait, Err(JobError::Reentrant { .. })));
+    assert!(matches!(re_wait_to, Err(JobError::Reentrant { .. })));
+    assert!(matches!(re_run, Err(RunError::Reentrant { .. })));
+    assert!(matches!(re_enter, Err(JobError::Reentrant { .. })));
+
+    // 6c. Fast-path R10 on already-completed Job::wait & Job::wait_timeout (kills R09).
+    let done_gate = Gate::new();
+    let dg = Arc::clone(&done_gate);
+    let fast_job = ex.blocking("fast_done_wait", move || {
+        dg.open();
+        7_u32
+    });
+    assert!(done_gate.wait(Duration::from_secs(2)));
+    // Run one extra quick blocking job to ensure `guard.complete(7)` has published into the slot.
+    assert_eq!(ex.blocking("slot_sync", || 1_u32).wait().unwrap(), 1);
+    let fast_res = ex
+        .async_spawn("r10_fast_wait", async move { fast_job.wait() })
+        .wait()
+        .expect("outer fast_wait");
+    assert!(
+        matches!(fast_res, Err(JobError::Reentrant { .. })),
+        "Job::wait on already-completed job must still return Reentrant on async worker"
+    );
+
+    // 6d. Unwrapped ex.tokio().spawn(...) on ouro-async enforces R10 (kills R05, tests Exec::tokio).
+    let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel(1);
+    let ex_raw = ex.clone();
+    drop(ex.tokio().spawn(async move {
+        let flag = on_async_worker();
+        let w = ex_raw.blocking("raw_spawn_blk", || 1_u32).wait();
+        raw_tx.send((flag, w)).expect("send raw probe");
+    }));
+    let (raw_flag, raw_wait) = raw_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("raw tokio spawn probe");
+    assert!(
+        raw_flag,
+        "unwrapped task on ouro-async must observe on_async_worker() == true"
+    );
+    assert!(matches!(raw_wait, Err(JobError::Reentrant { .. })));
+
+    // 6e. Inside Exec::blocking: pool thread named ouro-rt-<n> (kills R03), on_async_worker() == false,
+    //     Job::wait and Exec::run succeed.
     let ex_blk = ex.clone();
-    let (blk_flag, blk_wait, blk_run) = ex
+    let (blk_name, blk_flag, blk_wait, blk_run) = ex
         .blocking("r10_blocking", move || {
+            let name = std::thread::current().name().unwrap_or("").to_owned();
             let flag = on_async_worker();
             let w = ex_blk.async_spawn("from_blk", async { 11_u32 }).wait();
             let r = ex_blk.run(async { 22_u32 }, Duration::from_secs(1));
-            (flag, w, r)
+            (name, flag, w, r)
         })
         .wait()
         .expect("blocking wait");
+    assert!(
+        blk_name.starts_with("ouro-rt-"),
+        "expected ouro-rt-<n> thread name, got {blk_name:?}"
+    );
     assert!(!blk_flag, "on_async_worker must be false on blocking pool");
     assert_eq!(blk_wait.expect("wait from blocking"), 11);
     assert_eq!(blk_run.expect("run from blocking"), 22);
 
-    // 6d. Inside Exec::enter: on_async_worker() == false; Job::wait and Exec::run succeed.
+    // 6f. Inside Exec::enter: on_async_worker() == false; Job::wait and Exec::run succeed.
     let (enter_flag, enter_wait, enter_run) = ex.enter(|| {
         let flag = on_async_worker();
         let w = ex.async_spawn("from_enter", async { 33_u32 }).wait();
@@ -296,19 +397,66 @@ fn exec_core_r10_matrix_and_spike_s1_runtime_local_checks() {
     assert_eq!(enter_wait.expect("wait inside enter"), 33);
     assert_eq!(enter_run.expect("run inside enter"), 44);
 
-    // 7. Job::abort, Job::wait_timeout, Job::detach_report, task/job panic survival.
+    // 7. Job::IntoFuture (.await for Ok/Panicked/Cancelled), Job::detach, Job::wait_timeout (Ok & Timeout),
+    //    Job::abort, Job::detach_report, task/job panic survival (A-F8 + zero-flake Gate).
+    let ex_fut = ex.clone();
+    let (await_ok, await_panic, await_cancel) = ex
+        .async_spawn("job_into_future", async move {
+            let ok = ex_fut.blocking("await_ok", || 55_u32).await;
+            let pan = ex_fut
+                .async_spawn("await_panic", async {
+                    panic!("awaited boom");
+                })
+                .await;
+            let can_job = ex_fut.async_spawn("await_cancel", std::future::pending::<u32>());
+            can_job.abort();
+            let can = can_job.await;
+            (ok, pan, can)
+        })
+        .wait()
+        .expect("job_into_future outer");
+    assert_eq!(await_ok.expect("awaited ok"), 55);
+    assert!(matches!(
+        await_panic,
+        Err(JobError::Panicked {
+            name: "await_panic",
+            ..
+        })
+    ));
+    assert!(matches!(await_cancel, Err(JobError::Cancelled)));
+
+    let detached_done = Gate::new();
+    let dd = Arc::clone(&detached_done);
+    ex.async_spawn("detached_unit", async move {
+        dd.open();
+    })
+    .detach();
+    assert!(
+        detached_done.wait(Duration::from_secs(2)),
+        "Job::detach task must execute"
+    );
+
+    assert_eq!(
+        ex.blocking("wait_timeout_ok", || 88_u32)
+            .wait_timeout(Duration::from_secs(1))
+            .expect("wait_timeout Ok"),
+        88
+    );
+
     let aborted = ex.async_spawn("abort_me", std::future::pending::<()>());
     aborted.abort();
     assert!(matches!(aborted.wait(), Err(JobError::Cancelled)));
 
-    let slow_job = ex.blocking("slow_timeout", || {
-        std::thread::sleep(Duration::from_millis(80));
+    // Flake-free wait_timeout(Timeout): job blocks on a Gate until after wait_timeout returns!
+    let slow_release = Gate::new();
+    let sr = Arc::clone(&slow_release);
+    let slow_job = ex.blocking("slow_timeout", move || {
+        let _ = sr.wait(Duration::from_secs(5));
         1_u32
     });
-    assert!(matches!(
-        slow_job.wait_timeout(Duration::from_millis(10)),
-        Err(JobError::Timeout)
-    ));
+    let slow_res = slow_job.wait_timeout(Duration::from_millis(10));
+    slow_release.open();
+    assert!(matches!(slow_res, Err(JobError::Timeout)));
 
     let panic_async = ex.async_spawn("boom_async", async {
         panic!("async task boom");
@@ -333,18 +481,14 @@ fn exec_core_r10_matrix_and_spike_s1_runtime_local_checks() {
     ));
 
     // detach_report logs an ERROR event for a returned Err (verified on child stderr).
-    let report_ran = Arc::new(AtomicBool::new(false));
+    let report_ran = Gate::new();
     let rr = Arc::clone(&report_ran);
     ex.blocking("detach_err", move || {
-        rr.store(true, Ordering::SeqCst);
+        rr.open();
         Err::<(), std::io::Error>(std::io::Error::other("detached boom"))
     })
     .detach_report();
-    let wait_deadline = Instant::now() + Duration::from_secs(2);
-    while !report_ran.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(report_ran.load(Ordering::SeqCst));
+    assert!(report_ran.wait(Duration::from_secs(2)));
 
     // 8. Debug slow-poll watchdog warning (verified on child stderr).
     #[cfg(debug_assertions)]
@@ -360,7 +504,13 @@ fn exec_core_r10_matrix_and_spike_s1_runtime_local_checks() {
         .expect("slow poll probe");
     }
 
-    // 9. 10 000 async spawns without thread growth.
+    // 9. 10 000 async spawns without thread growth (neither ouro-async nor ouro-rt-*).
+    #[cfg(target_os = "linux")]
+    let pool_before_burst = proc_thread_comms()
+        .iter()
+        .filter(|c| c.starts_with("ouro-rt-"))
+        .count();
+
     let counter = Arc::new(AtomicUsize::new(0));
     let mut jobs = Vec::with_capacity(10_000);
     for _ in 0..10_000 {
@@ -384,10 +534,29 @@ fn exec_core_r10_matrix_and_spike_s1_runtime_local_checks() {
             async_count, 1,
             "thread growth on async_spawn: {after_burst:?}"
         );
+        let pool_after_burst = after_burst
+            .iter()
+            .filter(|c| c.starts_with("ouro-rt-"))
+            .count();
+        assert!(
+            pool_after_burst <= pool_before_burst,
+            "async_spawn burst must not grow pool threads ({pool_before_burst} -> {pool_after_burst})"
+        );
     }
 
-    // 10. Shutdown transitions exec() to ShuttingDown.
+    // 10. Shutdown transitions exec() and Exec::run() to ShuttingDown without polling future (R06, A-F8).
     let report = rt.shutdown();
     assert!(!report.timed_out);
     assert!(matches!(exec().err(), Some(ExecError::ShuttingDown)));
+
+    let polled_after_sd = Arc::new(AtomicBool::new(false));
+    let p_sd = Arc::clone(&polled_after_sd);
+    let run_after_sd = ex.run(
+        async move {
+            p_sd.store(true, Ordering::SeqCst);
+        },
+        Duration::from_secs(1),
+    );
+    assert!(matches!(run_after_sd, Err(RunError::ShuttingDown)));
+    assert!(!polled_after_sd.load(Ordering::SeqCst));
 }

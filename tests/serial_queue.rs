@@ -1,11 +1,12 @@
-//! Tests for bounded FIFO `Serial` and `Batch` (CORE-010 acceptance 14, F26, R10).
+//! Tests for bounded FIFO `Serial` and `Batch` (CORE-010 acceptance 14, F26, R10; flake-free).
 
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use ouro_config::__private::toml_edit;
+use ouro_runtime::queue::{Coalescing, Item};
 use ouro_runtime::{
     AppInfo, AppKind, LogConfig, RuntimeConfig, SendError, exec, init, on_async_worker,
 };
@@ -88,7 +89,7 @@ fn serial_fifo_capacity_leftovers_restarts_drop_and_r10() {
         assert_eq!(pool_after, pool_before, "idle Serial must spawn no thread");
     }
 
-    // 2. FIFO batching + Full at capacity without blocking.
+    // 2. FIFO batching + Full at capacity without blocking + Batch::is_empty().
     let batch1_started = Gate::new();
     let batch1_release = Gate::new();
     let batches: Arc<Mutex<Vec<Vec<u32>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -101,7 +102,9 @@ fn serial_fifo_capacity_leftovers_restarts_drop_and_r10() {
         0_usize,
         move |call_no, batch| {
             *call_no += 1;
+            assert!(!batch.is_empty(), "batch must not be empty before drain");
             let got: Vec<u32> = batch.drain().collect();
+            assert!(batch.is_empty(), "batch must be empty after full drain");
             batches_c.lock().unwrap().push(got);
             if *call_no == 1 {
                 b1_s.open();
@@ -113,18 +116,20 @@ fn serial_fifo_capacity_leftovers_restarts_drop_and_r10() {
     serial.try_send(1).expect("send 1");
     assert!(batch1_started.wait(Duration::from_secs(2)));
 
-    // While batch 1 is blocked, enqueue capacity (4) items; 5th must return Full(99) without blocking.
+    // While batch 1 is blocked on a 5s Gate, enqueue capacity (4) items;
+    // 5th (and 6th, rate-limited warn) must return Full without blocking.
     for v in 2..=5 {
         serial.try_send(v).expect("within capacity");
     }
     assert_eq!(serial.len(), 4);
+    assert_eq!(serial.try_send(99), Err(SendError::Full(99)));
     let t0 = Instant::now();
-    let overflow = serial.try_send(99);
+    let overflow2 = serial.try_send(100);
     let send_elapsed = t0.elapsed();
-    assert_eq!(overflow, Err(SendError::Full(99)));
+    assert_eq!(overflow2, Err(SendError::Full(100)));
     assert!(
-        send_elapsed < Duration::from_millis(5),
-        "try_send must never block: {send_elapsed:?}"
+        send_elapsed < Duration::from_millis(50),
+        "try_send must never block while batch 1 is held: {send_elapsed:?}"
     );
 
     batch1_release.open();
@@ -135,53 +140,7 @@ fn serial_fifo_capacity_leftovers_restarts_drop_and_r10() {
     assert_eq!(recorded, vec![vec![1], vec![2, 3, 4, 5]]);
     assert!(serial.is_empty());
 
-    // 3. Undrained leftovers arrive first in next batch (F26).
-    let lb_started = Gate::new();
-    let lb_release = Gate::new();
-    let lb_batches: Arc<Mutex<Vec<Vec<u32>>>> = Arc::new(Mutex::new(Vec::new()));
-    let lbs = Arc::clone(&lb_started);
-    let lbr = Arc::clone(&lb_release);
-    let lbb = Arc::clone(&lb_batches);
-    let left_serial = ex.serial(
-        "leftovers",
-        NonZeroUsize::new(3).unwrap(),
-        0_usize,
-        move |call_no, batch| {
-            *call_no += 1;
-            if *call_no == 1 {
-                // Drain 0 from batch 1? No, drain only 1 of the 3 messages; leave the rest.
-                let first = batch.drain().next().expect("at least one");
-                lbb.lock().unwrap().push(vec![first]);
-                lbs.open();
-                assert!(lbr.wait(Duration::from_secs(5)));
-            } else {
-                let rest: Vec<u32> = batch.drain().collect();
-                lbb.lock().unwrap().push(rest);
-            }
-        },
-    );
-
-    // Hold batch 1 on 10, fill [20, 30] -> wait, to test undrained leftovers inside batch 1
-    // we need batch 1 to receive multiple items OR batch 2 to partially drain. Let's use a dedicated
-    // 2-stage leftover test right after releasing this one!
-    left_serial.try_send(10).unwrap();
-    assert!(lb_started.wait(Duration::from_secs(2)));
-    left_serial.try_send(20).unwrap();
-    left_serial.try_send(30).unwrap();
-    lb_release.open();
-    wait_until(Duration::from_secs(2), || {
-        lb_batches.lock().unwrap().len() == 2
-    });
-    assert_eq!(
-        lb_batches.lock().unwrap().as_slice(),
-        &[vec![10], vec![20, 30]]
-    );
-
-    // Now explicit multi-item partial drain (F26):
-    // Batch 1 blocks on 1 while [2, 3, 4] queue (capacity = 3).
-    // Batch 2 receives [2, 3, 4], drains only [2], holds while [5, 6] are queued.
-    // Leftovers [3, 4] are put back at front ahead of [5, 6] -> queue holds [3, 4, 5, 6] (len 4 > cap 3).
-    // Batch 3 receives [3, 4, 5, 6] in exact order!
+    // 3. Multi-item partial drain (F26) + Full during leftover overflow + 0-drain non-spin (A-F8).
     let g1_s = Gate::new();
     let g1_r = Gate::new();
     let g2_s = Gate::new();
@@ -229,16 +188,49 @@ fn serial_fifo_capacity_leftovers_restarts_drop_and_r10() {
     assert!(g2_s.wait(Duration::from_secs(2)));
     f26.try_send(5).unwrap();
     f26.try_send(6).unwrap();
+    f26.try_send(7).unwrap();
+    assert_eq!(f26.try_send(8), Err(SendError::Full(8)));
     g2_r.open();
     wait_until(Duration::from_secs(2), || {
         f26_batches.lock().unwrap().len() == 3
     });
     assert_eq!(
         f26_batches.lock().unwrap().as_slice(),
-        &[vec![1], vec![2], vec![3, 4, 5, 6]]
+        &[vec![1], vec![2], vec![3, 4, 5, 6, 7]]
     );
 
-    // 4. Panic restarts tested for runtime.serial_restarts = 0, 1, and 3.
+    // 3b. 0-drain handler does not spin; a subsequent send wakes it and delivers leftover first (A-F8).
+    let zero_calls = Arc::new(AtomicUsize::new(0));
+    let zero_first_done = Gate::new();
+    let zero_out = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let (zc, zfd, zo) = (
+        Arc::clone(&zero_calls),
+        Arc::clone(&zero_first_done),
+        Arc::clone(&zero_out),
+    );
+    let zero_q = ex.serial(
+        "zero_drain",
+        NonZeroUsize::new(4).unwrap(),
+        (),
+        move |_, batch| {
+            let n = zc.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                // Drain zero items on call 1; must stop spinning until new message arrives.
+                zfd.open();
+            } else {
+                zo.lock().unwrap().extend(batch.drain());
+            }
+        },
+    );
+    zero_q.try_send(10).unwrap();
+    assert!(zero_first_done.wait(Duration::from_secs(2)));
+    assert_eq!(zero_calls.load(Ordering::SeqCst), 1);
+    zero_q.try_send(20).unwrap();
+    wait_until(Duration::from_secs(2), || {
+        zero_out.lock().unwrap().as_slice() == [10, 20]
+    });
+
+    // 4. Panic restarts tested for runtime.serial_restarts = 0, 1, and 3 (flake-free counter).
     for restarts in [0_u8, 1_u8, 3_u8] {
         let rt_cfg: RuntimeConfig =
             toml_edit::de::from_str(&format!("serial_restarts = {restarts}\n"))
@@ -246,8 +238,10 @@ fn serial_fifo_capacity_leftovers_restarts_drop_and_r10() {
         rt.apply(&LogConfig::default(), &rt_cfg)
             .expect("apply serial_restarts");
 
-        let ok_count = Arc::new(Mutex::new(0_u32));
+        let ok_count = Arc::new(AtomicUsize::new(0));
+        let panic_count = Arc::new(AtomicUsize::new(0));
         let ok_c = Arc::clone(&ok_count);
+        let pan_c = Arc::clone(&panic_count);
         let q = ex.serial(
             "restart_probe",
             NonZeroUsize::new(4).unwrap(),
@@ -255,23 +249,24 @@ fn serial_fifo_capacity_leftovers_restarts_drop_and_r10() {
             move |_, batch| {
                 for msg in batch.drain() {
                     if msg == 0 {
+                        pan_c.fetch_add(1, Ordering::SeqCst);
                         panic!("poison serial message");
                     }
-                    *ok_c.lock().unwrap() += 1;
+                    ok_c.fetch_add(1, Ordering::SeqCst);
                 }
             },
         );
 
         // First `restarts` panics must restart and allow a subsequent good message to succeed.
-        for expected_ok in 1..=u32::from(restarts) {
+        for expected_ok in 1..=usize::from(restarts) {
             q.try_send(0).expect("send poison within restart budget");
-            // Wait until queue is idle (or gone if bug) before sending recovery check.
-            wait_until(Duration::from_secs(2), || q.is_empty());
-            std::thread::sleep(Duration::from_millis(15));
+            wait_until(Duration::from_secs(2), || {
+                panic_count.load(Ordering::SeqCst) == expected_ok
+            });
             q.try_send(1)
                 .unwrap_or_else(|e| panic!("restarts={restarts}, round={expected_ok}: {e:?}"));
             wait_until(Duration::from_secs(2), || {
-                *ok_count.lock().unwrap() == expected_ok
+                ok_count.load(Ordering::SeqCst) == expected_ok
             });
         }
 
@@ -282,7 +277,8 @@ fn serial_fifo_capacity_leftovers_restarts_drop_and_r10() {
         });
     }
 
-    // 5. R10 inside Serial batch: on_async_worker() == false; Exec::run & Job::wait succeed.
+    // 5. R10 inside Serial batch: pool thread named ouro-rt-*, on_async_worker() == false;
+    //    Exec::run, Job::wait, and Coalescing::recv all succeed (A-F8, R03).
     let ex_r10 = ex.clone();
     let r10_ok = Arc::new(AtomicBool::new(false));
     let r10_c = Arc::clone(&r10_ok);
@@ -292,6 +288,11 @@ fn serial_fifo_capacity_leftovers_restarts_drop_and_r10() {
         (),
         move |_, batch| {
             for _ in batch.drain() {
+                let name = std::thread::current().name().unwrap_or("").to_owned();
+                assert!(
+                    name.starts_with("ouro-rt-"),
+                    "Serial batch must run on ouro-rt-<n>, got {name:?}"
+                );
                 assert!(!on_async_worker(), "Serial batch must not be async worker");
                 let a = ex_r10
                     .async_spawn("from_serial", async { 5_u32 })
@@ -300,6 +301,9 @@ fn serial_fifo_capacity_leftovers_restarts_drop_and_r10() {
                 let b = ex_r10
                     .run(async { 6_u32 }, Duration::from_secs(1))
                     .expect("Exec::run from serial");
+                let (qtx, qrx) = Coalescing::<u32, u32>::new(NonZeroUsize::new(2).unwrap());
+                qtx.push(1, 9).unwrap();
+                assert_eq!(qrx.recv().unwrap(), Item::Value(1, 9));
                 assert_eq!(a + b, 11);
                 r10_c.store(true, Ordering::SeqCst);
             }

@@ -1,6 +1,7 @@
 //! Regression reproducer for B-F6 (I4): `Runtime::shutdown` with `shutdown_timeout_ms = 0`
-//! and a live job must report `timed_out: true` and `live_jobs == 1`.
+//! and a live job must report `timed_out: true`, `live_jobs == 1`, and emit `"shutdown timeout"` WARN.
 
+use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,6 +46,25 @@ impl Gate {
 
 #[test]
 fn adv_08_zero_shutdown_timeout_with_live_job_reports_timed_out() {
+    if std::env::var_os("OURO_ADV08_CHILD").is_none() {
+        let exe = std::env::current_exe().expect("current_exe");
+        let output = Command::new(exe)
+            .arg("--exact")
+            .arg("adv_08_zero_shutdown_timeout_with_live_job_reports_timed_out")
+            .arg("--nocapture")
+            .env("OURO_ADV08_CHILD", "1")
+            .env("OURO_TEST_LOG", "1")
+            .output()
+            .expect("spawn adv_08 child");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "adv_08 child failed:\n{stderr}");
+        assert!(
+            stderr.contains("WARN") && stderr.contains("shutdown timeout"),
+            "expected shutdown timeout WARN event on stderr:\n{stderr}"
+        );
+        return;
+    }
+
     let rt = init(AppInfo {
         name: "adv_08",
         version: "0.1.0",
