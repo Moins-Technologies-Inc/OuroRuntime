@@ -429,7 +429,7 @@ impl<K: Eq + Hash + Clone, V> Coalescing<K, V> {
     /// ```
     pub fn into_stream(self) -> impl Stream<Item = Item<K, V>> + Send
     where
-        K: Send + Sync + 'static,
+        K: Send + 'static,
         V: Send + 'static,
     {
         CoalescingStream {

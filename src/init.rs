@@ -11,13 +11,17 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::reload;
 use tracing_subscriber::util::SubscriberInitExt;
 
-use crate::config::{BudgetWarning, LogConfig, RuntimeConfig, ThreadBudget, derive_thread_budget};
+use crate::config::{
+    AnsiMode, BudgetWarning, Format, LogConfig, RuntimeConfig, Sink, SpanEvents, ThreadBudget,
+    derive_thread_budget, diff_configs,
+};
 use crate::error::Trace;
 use crate::errors::{ApplyError, InitError, RunError};
 #[cfg(test)]
 use crate::log_setup::CapturedEvent;
 use crate::log_setup::{
-    TestCaptureLayer, effective_targets, max_log_level, parse_env_overrides, parse_targets,
+    TestCaptureLayer, build_stderr_fmt_layer, effective_targets, max_log_level,
+    parse_env_overrides, parse_targets, resolve_active_sinks,
 };
 
 /// Static identity of the running Ouro application.
@@ -85,6 +89,8 @@ pub struct ShutdownReport {
 }
 
 type ReloadFn = Box<dyn Fn(Targets) -> Result<(), reload::Error> + Send + Sync>;
+type FmtReloadFn =
+    Box<dyn Fn(Format, AnsiMode, SpanEvents) -> Result<(), reload::Error> + Send + Sync>;
 
 pub(crate) struct ProcessState {
     #[expect(dead_code, reason = "read by slice 3 relaunch and gpu_faults")]
@@ -100,6 +106,10 @@ pub(crate) struct ProcessState {
 
 static PROCESS_STATE: OnceLock<ProcessState> = OnceLock::new();
 static INITIALISED: AtomicBool = AtomicBool::new(false);
+static WARNED_MULTICORE: AtomicBool = AtomicBool::new(false);
+static WARNED_ASYNC_WORKERS: AtomicBool = AtomicBool::new(false);
+static WARNED_TIMING: AtomicBool = AtomicBool::new(false);
+static WARNED_UNIMPL_SINKS: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn process_state() -> Option<&'static ProcessState> {
     PROCESS_STATE.get()
@@ -118,7 +128,8 @@ struct RuntimeInner {
     debug_filter: Option<Targets>,
     log_cfg: LogConfig,
     rt_cfg: RuntimeConfig,
-    reload: ReloadFn,
+    reload_filter: ReloadFn,
+    reload_fmt: Option<FmtReloadFn>,
 }
 
 /// Live runtime handle returned by [`init`].
@@ -135,26 +146,32 @@ pub struct Runtime {
 }
 
 thread_local! {
-    static IN_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
+    // 3-state reentrancy guard (B-F11): 0 = normal, 1 = inside tracing emit, >= 2 = inside prev hook.
+    static PANIC_HOOK_DEPTH: Cell<u8> = const { Cell::new(0) };
 }
 
-struct PanicHookGuard;
+struct PanicHookDepthGuard(u8);
 
-impl Drop for PanicHookGuard {
+impl Drop for PanicHookDepthGuard {
     fn drop(&mut self) {
-        IN_PANIC_HOOK.set(false);
+        PANIC_HOOK_DEPTH.set(self.0);
     }
 }
 
 fn install_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if IN_PANIC_HOOK.get() {
+        let depth = PANIC_HOOK_DEPTH.get();
+        if depth >= 2 {
+            return;
+        }
+        let _guard = PanicHookDepthGuard(depth);
+        if depth == 1 {
+            PANIC_HOOK_DEPTH.set(2);
             prev(info);
             return;
         }
-        IN_PANIC_HOOK.set(true);
-        let _guard = PanicHookGuard;
+        PANIC_HOOK_DEPTH.set(1);
 
         let current = std::thread::current();
         let thread = current.name().unwrap_or("<unnamed>");
@@ -176,6 +193,7 @@ fn install_panic_hook() {
             payload = %payload,
             "panic captured"
         );
+        PANIC_HOOK_DEPTH.set(2);
         prev(info);
     }));
 }
@@ -183,9 +201,11 @@ fn install_panic_hook() {
 fn install_subscriber(
     kind: AppKind,
     initial_targets: Targets,
-    test_log_stderr: bool,
-) -> Result<(ReloadFn, Option<TestCaptureLayer>), InitError> {
-    let (filter_layer, handle) = reload::Layer::new(initial_targets);
+    stderr_enabled: bool,
+    log_cfg: &LogConfig,
+) -> Result<(ReloadFn, Option<FmtReloadFn>, Option<TestCaptureLayer>), InitError> {
+    let (filter_layer, filter_handle) = reload::Layer::new(initial_targets);
+    let init_fmt = (*log_cfg.format(), *log_cfg.ansi(), *log_cfg.span_events());
 
     match kind {
         AppKind::Test => {
@@ -196,10 +216,9 @@ fn install_subscriber(
             #[cfg(any(debug_assertions, feature = "error-trace"))]
             let registry = registry.with(tracing_error::ErrorLayer::default());
 
-            if test_log_stderr {
-                let fmt_layer = tracing_subscriber::fmt::layer()
-                    .compact()
-                    .with_writer(std::io::stderr);
+            let reload_fmt: Option<FmtReloadFn> = if stderr_enabled {
+                let (fmt_layer, fmt_handle) =
+                    reload::Layer::new(build_stderr_fmt_layer(init_fmt.0, init_fmt.1, init_fmt.2));
                 registry
                     .with(filter_layer)
                     .with(capture_clone)
@@ -209,6 +228,9 @@ fn install_subscriber(
                         source,
                         trace: Trace::capture(),
                     })?;
+                Some(Box::new(move |format, ansi, span_events| {
+                    fmt_handle.reload(build_stderr_fmt_layer(format, ansi, span_events))
+                }))
             } else {
                 registry
                     .with(filter_layer)
@@ -218,10 +240,11 @@ fn install_subscriber(
                         source,
                         trace: Trace::capture(),
                     })?;
-            }
+                None
+            };
 
-            let reload_fn: ReloadFn = Box::new(move |targets| handle.reload(targets));
-            Ok((reload_fn, Some(capture)))
+            let reload_filter: ReloadFn = Box::new(move |targets| filter_handle.reload(targets));
+            Ok((reload_filter, reload_fmt, Some(capture)))
         }
         AppKind::Tui => {
             // TUI never writes logs to stderr (CORE-010 acceptance 3; journald/file in slice 3).
@@ -238,8 +261,8 @@ fn install_subscriber(
                     trace: Trace::capture(),
                 })?;
 
-            let reload_fn: ReloadFn = Box::new(move |targets| handle.reload(targets));
-            Ok((reload_fn, None))
+            let reload_filter: ReloadFn = Box::new(move |targets| filter_handle.reload(targets));
+            Ok((reload_filter, None, None))
         }
         AppKind::Gui | AppKind::Cli | AppKind::UserDaemon | AppKind::SystemDaemon => {
             let registry = tracing_subscriber::registry();
@@ -247,26 +270,45 @@ fn install_subscriber(
             #[cfg(any(debug_assertions, feature = "error-trace"))]
             let registry = registry.with(tracing_error::ErrorLayer::default());
 
-            let fmt_layer = tracing_subscriber::fmt::layer()
-                .compact()
-                .with_writer(std::io::stderr);
-            registry
-                .with(filter_layer)
-                .with(fmt_layer)
-                .try_init()
-                .map_err(|source| InitError::Subscriber {
-                    source,
-                    trace: Trace::capture(),
-                })?;
+            let reload_fmt: Option<FmtReloadFn> = if stderr_enabled {
+                let (fmt_layer, fmt_handle) =
+                    reload::Layer::new(build_stderr_fmt_layer(init_fmt.0, init_fmt.1, init_fmt.2));
+                registry
+                    .with(filter_layer)
+                    .with(fmt_layer)
+                    .try_init()
+                    .map_err(|source| InitError::Subscriber {
+                        source,
+                        trace: Trace::capture(),
+                    })?;
+                Some(Box::new(move |format, ansi, span_events| {
+                    fmt_handle.reload(build_stderr_fmt_layer(format, ansi, span_events))
+                }))
+            } else {
+                registry
+                    .with(filter_layer)
+                    .try_init()
+                    .map_err(|source| InitError::Subscriber {
+                        source,
+                        trace: Trace::capture(),
+                    })?;
+                None
+            };
 
-            let reload_fn: ReloadFn = Box::new(move |targets| handle.reload(targets));
-            Ok((reload_fn, None))
+            let reload_filter: ReloadFn = Box::new(move |targets| filter_handle.reload(targets));
+            Ok((reload_filter, reload_fmt, None))
         }
     }
 }
 
 /// Initialise the process-wide tracing subscriber, `log` bridge, panic hook,
 /// and runtime configuration slot. Starts no threads.
+///
+/// # Errors
+///
+/// Returns [`InitError::AlreadyInitialised`] if `init` has already been called in
+/// this process, or [`InitError::Subscriber`] if installing the global tracing
+/// subscriber fails.
 ///
 /// ```no_run
 /// let app = ouro_runtime::AppInfo {
@@ -305,18 +347,22 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
         false
     };
 
+    let (stderr_enabled, active_sinks) =
+        resolve_active_sinks(app.kind, env.log_sinks.as_deref(), test_log_stderr);
+
     let log_cfg = LogConfig::default();
     let rt_cfg = RuntimeConfig::default();
     let targets = effective_targets(None, env.log_filter.as_ref(), &log_cfg);
     let max_level = max_log_level(&targets);
 
-    let (reload, test_capture) = match install_subscriber(app.kind, targets, test_log_stderr) {
-        Ok(res) => res,
-        Err(err) => {
-            INITIALISED.store(false, Ordering::Release);
-            return Err(err);
-        }
-    };
+    let (reload_filter, reload_fmt, test_capture) =
+        match install_subscriber(app.kind, targets, stderr_enabled, &log_cfg) {
+            Ok(res) => res,
+            Err(err) => {
+                INITIALISED.store(false, Ordering::Release);
+                return Err(err);
+            }
+        };
 
     // `SubscriberInitExt::try_init` installs the `tracing-log` bridge automatically
     // when the `tracing-log` feature of `tracing-subscriber` is enabled.
@@ -348,6 +394,34 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
     if let Some((bad, err)) = &env.log_filter_invalid {
         tracing::warn!(source = "env", text = %bad, error = %err, "malformed filter string");
     }
+    if let Some(bad_mc) = &env.multicore_invalid {
+        tracing::warn!(
+            var = "OURO_MULTICORE",
+            value = %bad_mc,
+            "invalid OURO_MULTICORE value (expected 0 or 1); ignoring"
+        );
+    }
+    for sink in &env.log_sinks_unimplemented {
+        tracing::warn!(
+            var = "OURO_LOG_SINKS",
+            sink = %sink,
+            reason = "not_implemented_in_slice",
+            "log sink not implemented in slice 1; ignoring"
+        );
+    }
+    for sink in &env.log_sinks_invalid {
+        tracing::warn!(
+            var = "OURO_LOG_SINKS",
+            sink = %sink,
+            "unknown log sink in OURO_LOG_SINKS; ignoring"
+        );
+    }
+    if env.tui_stderr_refused {
+        tracing::warn!(
+            var = "OURO_LOG_SINKS",
+            "TUI never logs to stderr; ignoring stderr sink"
+        );
+    }
     for name in &env.non_unicode_names {
         tracing::warn!(var = name, "ignoring non-UTF-8 OURO_* environment variable");
     }
@@ -372,6 +446,7 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
         version = app.version,
         kind = app.kind.as_str(),
         level = log_cfg.level().as_str(),
+        sinks = ?active_sinks,
         multicore = budget.parallel,
         cpu_ceiling = budget.cpu_ceiling.get(),
         env_overrides = ?env.applied_names,
@@ -386,7 +461,8 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
             debug_filter: None,
             log_cfg,
             rt_cfg,
-            reload,
+            reload_filter,
+            reload_fmt,
         }),
         test_capture,
     })
@@ -395,18 +471,22 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
 fn emit_budget_warning(warning: BudgetWarning) {
     match warning {
         BudgetWarning::MulticoreFeatureOff => {
-            tracing::warn!(
-                reason = "feature_off",
-                setting = "runtime.multicore",
-                "multicore requested without multicore feature"
-            );
+            if !WARNED_MULTICORE.swap(true, Ordering::AcqRel) {
+                tracing::warn!(
+                    reason = "feature_off",
+                    setting = "runtime.multicore",
+                    "multicore requested without multicore feature"
+                );
+            }
         }
         BudgetWarning::AsyncWorkersFeatureOff => {
-            tracing::warn!(
-                reason = "feature_off",
-                setting = "runtime.async_workers",
-                "async_workers > 1 requested without multicore feature"
-            );
+            if !WARNED_ASYNC_WORKERS.swap(true, Ordering::AcqRel) {
+                tracing::warn!(
+                    reason = "feature_off",
+                    setting = "runtime.async_workers",
+                    "async_workers > 1 requested without multicore feature"
+                );
+            }
         }
         BudgetWarning::ParallelismProbeFailed(source) => {
             tracing::warn!(
@@ -418,95 +498,12 @@ fn emit_budget_warning(warning: BudgetWarning) {
     }
 }
 
-fn diff_configs(
-    old_log: &LogConfig,
-    new_log: &LogConfig,
-    old_rt: &RuntimeConfig,
-    new_rt: &RuntimeConfig,
-) -> (Vec<&'static str>, Vec<&'static str>) {
-    let mut changed = Vec::new();
-    let mut restart = Vec::new();
-
-    if old_log.level() != new_log.level() {
-        changed.push("log.level");
-    }
-    if old_log.filters() != new_log.filters() {
-        changed.push("log.filters");
-    }
-    if old_log.sinks() != new_log.sinks() {
-        changed.push("log.sinks");
-        restart.push("log.sinks");
-    }
-    if old_log.format() != new_log.format() {
-        changed.push("log.format");
-    }
-    if old_log.ansi() != new_log.ansi() {
-        changed.push("log.ansi");
-    }
-    if old_log.span_events() != new_log.span_events() {
-        changed.push("log.span_events");
-    }
-    if old_log.file() != new_log.file() {
-        changed.push("log.file");
-        restart.push("log.file");
-    }
-    if old_log.timing() != new_log.timing() {
-        changed.push("log.timing");
-    }
-
-    if old_rt.multicore() != new_rt.multicore() {
-        changed.push("runtime.multicore");
-    }
-    if old_rt.threads() != new_rt.threads() {
-        changed.push("runtime.threads");
-        restart.push("runtime.threads");
-    }
-    if old_rt.async_workers() != new_rt.async_workers() {
-        changed.push("runtime.async_workers");
-        restart.push("runtime.async_workers");
-    }
-    if old_rt.blocking_max() != new_rt.blocking_max() {
-        changed.push("runtime.blocking_max");
-        restart.push("runtime.blocking_max");
-    }
-    if old_rt.keepalive_ms() != new_rt.keepalive_ms() {
-        changed.push("runtime.keepalive_ms");
-        restart.push("runtime.keepalive_ms");
-    }
-    if old_rt.parallel_min_items() != new_rt.parallel_min_items() {
-        changed.push("runtime.parallel_min_items");
-    }
-    if old_rt.shutdown_timeout_ms() != new_rt.shutdown_timeout_ms() {
-        changed.push("runtime.shutdown_timeout_ms");
-    }
-    if old_rt.serial_restarts() != new_rt.serial_restarts() {
-        changed.push("runtime.serial_restarts");
-    }
-    if old_rt.worker_ready_ms() != new_rt.worker_ready_ms() {
-        changed.push("runtime.worker_ready_ms");
-        restart.push("runtime.worker_ready_ms");
-    }
-    if old_rt.exit_flush_ms() != new_rt.exit_flush_ms() {
-        changed.push("runtime.exit_flush_ms");
-    }
-    if old_rt.gpu_fault_limit() != new_rt.gpu_fault_limit() {
-        changed.push("runtime.gpu_fault_limit");
-    }
-    if old_rt.gpu_fault_window_s() != new_rt.gpu_fault_window_s() {
-        changed.push("runtime.gpu_fault_window_s");
-    }
-    if old_rt.idle_poll_floor_ms() != new_rt.idle_poll_floor_ms() {
-        changed.push("runtime.idle_poll_floor_ms");
-    }
-    if old_rt.slow_poll_warn_ms() != new_rt.slow_poll_warn_ms() {
-        changed.push("runtime.slow_poll_warn_ms");
-    }
-
-    (changed, restart)
-}
-
 impl Runtime {
     /// Apply updated logging and runtime configuration (idempotent).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApplyError::Reload`] if updating the active tracing subscriber fails.
     ///
     /// ```no_run
     /// # let app = ouro_runtime::AppInfo { name: "demo", version: "0.1.0", kind: ouro_runtime::AppKind::Test };
@@ -522,14 +519,26 @@ impl Runtime {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let (changed, restart_required) = diff_configs(&guard.log_cfg, log, &guard.rt_cfg, rt);
+        let fmt_changed = guard.log_cfg.format() != log.format()
+            || guard.log_cfg.ansi() != log.ansi()
+            || guard.log_cfg.span_events() != log.span_events();
+
         let targets =
             effective_targets(guard.debug_filter.as_ref(), guard.env_filter.as_ref(), log);
         let max_level = max_log_level(&targets);
 
-        (guard.reload)(targets).map_err(|source| ApplyError::Reload {
+        (guard.reload_filter)(targets).map_err(|source| ApplyError::Reload {
             source,
             trace: Trace::capture(),
         })?;
+        if fmt_changed && let Some(reload_fmt) = &guard.reload_fmt {
+            reload_fmt(*log.format(), *log.ansi(), *log.span_events()).map_err(|source| {
+                ApplyError::Reload {
+                    source,
+                    trace: Trace::capture(),
+                }
+            })?;
+        }
         log::set_max_level(max_level);
 
         let (budget, warnings) = derive_thread_budget(
@@ -561,12 +570,33 @@ impl Runtime {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = budget;
         }
 
+        let timing_requested = *log.timing();
+        let unimpl_sinks_requested = log
+            .sinks()
+            .as_slice()
+            .iter()
+            .any(|s| matches!(s, Sink::Journald | Sink::File));
+
         guard.log_cfg = log.clone();
         guard.rt_cfg = rt.clone();
         drop(guard);
 
         for warn in warnings {
             emit_budget_warning(warn);
+        }
+        if timing_requested && !WARNED_TIMING.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                setting = "log.timing",
+                reason = "not_implemented_in_slice",
+                "log.timing is not implemented in slice 1"
+            );
+        }
+        if unimpl_sinks_requested && !WARNED_UNIMPL_SINKS.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                setting = "log.sinks",
+                reason = "not_implemented_in_slice",
+                "journald and file log sinks are not implemented in slice 1"
+            );
         }
 
         if !changed.is_empty() {
@@ -589,6 +619,12 @@ impl Runtime {
     ///
     /// Refused for [`AppKind::SystemDaemon`] (ruling R9). A malformed filter string
     /// keeps the previous filter active, logs a warning, and returns [`ApplyError::InvalidFilter`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApplyError::UnsupportedForKind`] for [`AppKind::SystemDaemon`],
+    /// [`ApplyError::InvalidFilter`] if `filter` is empty or invalid syntax, or
+    /// [`ApplyError::Reload`] if updating the active tracing subscriber fails.
     ///
     /// ```no_run
     /// # let app = ouro_runtime::AppInfo { name: "demo", version: "0.1.0", kind: ouro_runtime::AppKind::Test };
@@ -629,7 +665,7 @@ impl Runtime {
         let targets = effective_targets(parsed.as_ref(), guard.env_filter.as_ref(), &guard.log_cfg);
         let max_level = max_log_level(&targets);
 
-        (guard.reload)(targets).map_err(|source| ApplyError::Reload {
+        (guard.reload_filter)(targets).map_err(|source| ApplyError::Reload {
             source,
             trace: Trace::capture(),
         })?;

@@ -1,7 +1,9 @@
-//! Tracing filter parsing, precedence resolution, `log` max-level calculation, and test capture.
+//! Tracing filter parsing, sink resolution, reloadable formatting layers,
+//! precedence resolution, `log` max-level calculation, and test capture.
 
 use std::ffi::OsString;
 use std::fmt;
+use std::io::IsTerminal;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
@@ -9,9 +11,11 @@ use thiserror::Error;
 use tracing::field::{Field, Visit};
 use tracing_subscriber::Layer;
 use tracing_subscriber::filter::{LevelFilter, ParseError, Targets};
+use tracing_subscriber::fmt::format::FmtSpan;
+use tracing_subscriber::registry::LookupSpan;
 
 use crate::AppKind;
-use crate::config::LogConfig;
+use crate::config::{AnsiMode, Format, LogConfig, Sink, SpanEvents};
 
 /// Typed error returned by [`parse_targets`] (invariant I2).
 #[derive(Debug, Error)]
@@ -55,8 +59,12 @@ impl CapturedEvent {
 pub(crate) struct EnvOverrides {
     pub(crate) log_filter: Option<Targets>,
     pub(crate) log_filter_invalid: Option<(String, FilterParseError)>,
-    pub(crate) log_sinks: Option<String>,
+    pub(crate) log_sinks: Option<Vec<Sink>>,
+    pub(crate) log_sinks_unimplemented: Vec<String>,
+    pub(crate) log_sinks_invalid: Vec<String>,
+    pub(crate) tui_stderr_refused: bool,
     pub(crate) multicore: Option<bool>,
+    pub(crate) multicore_invalid: Option<String>,
     pub(crate) ignored_for_system: Vec<&'static str>,
     pub(crate) non_unicode_names: Vec<&'static str>,
     pub(crate) applied_names: Vec<&'static str>,
@@ -119,10 +127,10 @@ pub(crate) fn max_log_level(targets: &Targets) -> log::LevelFilter {
     max
 }
 
-fn parse_bool_env(raw: &str) -> Option<bool> {
+fn parse_multicore_env(raw: &str) -> Option<bool> {
     match raw.trim() {
-        "1" | "true" | "TRUE" | "yes" => Some(true),
-        "0" | "false" | "FALSE" | "no" => Some(false),
+        "1" => Some(true),
+        "0" => Some(false),
         _ => None,
     }
 }
@@ -175,18 +183,121 @@ pub(crate) fn parse_env_overrides(
         read_utf8_env("OURO_LOG_SINKS", &env_lookup, &mut out.non_unicode_names)
         && !raw_sinks.trim().is_empty()
     {
-        out.log_sinks = Some(raw_sinks);
-        out.applied_names.push("OURO_LOG_SINKS");
+        let mut parsed = Vec::new();
+        for token in raw_sinks
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match token.to_ascii_lowercase().as_str() {
+                "auto" => parsed.push(Sink::Auto),
+                "stderr" => {
+                    if kind == AppKind::Tui {
+                        out.tui_stderr_refused = true;
+                    } else {
+                        parsed.push(Sink::Stderr);
+                    }
+                }
+                "journald" | "file" => {
+                    out.log_sinks_unimplemented.push(token.to_owned());
+                }
+                _ => {
+                    out.log_sinks_invalid.push(token.to_owned());
+                }
+            }
+        }
+        if !parsed.is_empty() {
+            out.log_sinks = Some(parsed);
+            out.applied_names.push("OURO_LOG_SINKS");
+        }
     }
 
-    if let Some(raw_mc) = read_utf8_env("OURO_MULTICORE", &env_lookup, &mut out.non_unicode_names)
-        && let Some(val) = parse_bool_env(&raw_mc)
-    {
-        out.multicore = Some(val);
-        out.applied_names.push("OURO_MULTICORE");
+    if let Some(raw_mc) = read_utf8_env("OURO_MULTICORE", &env_lookup, &mut out.non_unicode_names) {
+        match parse_multicore_env(&raw_mc) {
+            Some(val) => {
+                out.multicore = Some(val);
+                out.applied_names.push("OURO_MULTICORE");
+            }
+            None => {
+                out.multicore_invalid = Some(raw_mc);
+            }
+        }
     }
 
     out
+}
+
+/// Resolve whether stderr output is active and return the truthful active sink labels (I8).
+#[must_use]
+pub(crate) fn resolve_active_sinks(
+    kind: AppKind,
+    env_sinks: Option<&[Sink]>,
+    test_log_stderr: bool,
+) -> (bool, Vec<&'static str>) {
+    match kind {
+        AppKind::Tui => (false, Vec::new()),
+        AppKind::Test => {
+            let env_wants_stderr = env_sinks.is_some_and(|sinks| sinks.contains(&Sink::Stderr));
+            let stderr_on = test_log_stderr || env_wants_stderr;
+            let mut names = vec!["test_capture"];
+            if stderr_on {
+                names.push("stderr");
+            }
+            (stderr_on, names)
+        }
+        AppKind::Gui | AppKind::Cli | AppKind::UserDaemon | AppKind::SystemDaemon => {
+            let stderr_on = env_sinks
+                .is_none_or(|sinks| sinks.contains(&Sink::Auto) || sinks.contains(&Sink::Stderr));
+            let names = if stderr_on {
+                vec!["stderr"]
+            } else {
+                Vec::new()
+            };
+            (stderr_on, names)
+        }
+    }
+}
+
+/// Build a boxed stderr formatting layer honouring `format`, `ansi`, and `span_events` (I8).
+pub(crate) fn build_stderr_fmt_layer<S>(
+    format: Format,
+    ansi: AnsiMode,
+    span_events: SpanEvents,
+) -> Box<dyn Layer<S> + Send + Sync>
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+{
+    let use_ansi = match ansi {
+        AnsiMode::Always => true,
+        AnsiMode::Never => false,
+        AnsiMode::Auto => std::io::stderr().is_terminal(),
+    };
+    let fmt_span = match span_events {
+        SpanEvents::None => FmtSpan::NONE,
+        SpanEvents::New => FmtSpan::NEW,
+        SpanEvents::Close => FmtSpan::CLOSE,
+        SpanEvents::Active => FmtSpan::ACTIVE,
+        SpanEvents::Full => FmtSpan::FULL,
+    };
+    match format {
+        Format::Compact => tracing_subscriber::fmt::layer()
+            .compact()
+            .with_ansi(use_ansi)
+            .with_span_events(fmt_span)
+            .with_writer(std::io::stderr)
+            .boxed(),
+        Format::Pretty => tracing_subscriber::fmt::layer()
+            .pretty()
+            .with_ansi(use_ansi)
+            .with_span_events(fmt_span)
+            .with_writer(std::io::stderr)
+            .boxed(),
+        Format::Full => tracing_subscriber::fmt::layer()
+            .with_ansi(use_ansi)
+            .with_span_events(fmt_span)
+            .with_writer(std::io::stderr)
+            .boxed(),
+    }
 }
 
 /// In-memory capture layer used by `AppKind::Test`.
@@ -255,9 +366,9 @@ mod tests {
 
     use super::{
         FilterParseError, TestCaptureLayer, build_targets, effective_targets, max_log_level,
-        parse_env_overrides, parse_targets,
+        parse_env_overrides, parse_targets, resolve_active_sinks,
     };
-    use crate::{AppKind, Level, LogConfig, TargetMap};
+    use crate::{AppKind, Level, LogConfig, Sink, TargetMap};
 
     #[test]
     fn targets_parsing_accepts_valid_and_rejects_malformed() {
@@ -305,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn system_daemon_ignores_all_ouro_env_vars_and_flags_non_unicode() {
+    fn system_daemon_ignores_all_ouro_env_vars_and_flags_unimplemented_or_invalid() {
         let lookup = |k: &str| match k {
             "OURO_LOG" => Some(OsString::from("trace")),
             "OURO_LOG_SINKS" => Some(OsString::from("stderr")),
@@ -325,10 +436,34 @@ mod tests {
 
         let gui = parse_env_overrides(AppKind::Gui, lookup);
         assert!(gui.log_filter.is_some());
-        assert_eq!(gui.log_sinks.as_deref(), Some("stderr"));
+        assert_eq!(gui.log_sinks.as_deref(), Some(&[Sink::Stderr][..]));
         assert_eq!(gui.multicore, Some(true));
         assert!(gui.ignored_for_system.is_empty());
         assert_eq!(gui.applied_names.len(), 3);
+
+        // Unimplemented sinks (journald/file) and malformed OURO_MULTICORE are never claimed applied (I8).
+        let unimpl = parse_env_overrides(AppKind::Cli, |k| match k {
+            "OURO_LOG_SINKS" => Some(OsString::from("journald,file,bogus")),
+            "OURO_MULTICORE" => Some(OsString::from("yes")),
+            _ => None,
+        });
+        assert!(unimpl.log_sinks.is_none());
+        assert!(unimpl.applied_names.is_empty());
+        assert_eq!(unimpl.log_sinks_unimplemented, vec!["journald", "file"]);
+        assert_eq!(unimpl.log_sinks_invalid, vec!["bogus"]);
+        assert_eq!(unimpl.multicore, None);
+        assert_eq!(unimpl.multicore_invalid.as_deref(), Some("yes"));
+
+        // TUI refuses OURO_LOG_SINKS=stderr.
+        let tui = parse_env_overrides(AppKind::Tui, |k| {
+            (k == "OURO_LOG_SINKS").then(|| OsString::from("stderr"))
+        });
+        assert!(tui.tui_stderr_refused);
+        assert!(tui.applied_names.is_empty());
+        let (tui_stderr, tui_names) =
+            resolve_active_sinks(AppKind::Tui, tui.log_sinks.as_deref(), false);
+        assert!(!tui_stderr);
+        assert!(tui_names.is_empty());
 
         #[cfg(unix)]
         {

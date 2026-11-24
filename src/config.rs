@@ -413,6 +413,95 @@ pub(crate) fn derive_thread_budget(
     )
 }
 
+/// Compare previous and incoming `LogConfig` / `RuntimeConfig` values and report
+/// `(changed_keys, restart_required_keys)`.
+pub(crate) fn diff_configs(
+    old_log: &LogConfig,
+    new_log: &LogConfig,
+    old_rt: &RuntimeConfig,
+    new_rt: &RuntimeConfig,
+) -> (Vec<&'static str>, Vec<&'static str>) {
+    let mut changed = Vec::new();
+    let mut restart = Vec::new();
+
+    if old_log.level() != new_log.level() {
+        changed.push("log.level");
+    }
+    if old_log.filters() != new_log.filters() {
+        changed.push("log.filters");
+    }
+    if old_log.sinks() != new_log.sinks() {
+        changed.push("log.sinks");
+        restart.push("log.sinks");
+    }
+    if old_log.format() != new_log.format() {
+        changed.push("log.format");
+    }
+    if old_log.ansi() != new_log.ansi() {
+        changed.push("log.ansi");
+    }
+    if old_log.span_events() != new_log.span_events() {
+        changed.push("log.span_events");
+    }
+    if old_log.file() != new_log.file() {
+        changed.push("log.file");
+        restart.push("log.file");
+    }
+    if old_log.timing() != new_log.timing() {
+        changed.push("log.timing");
+    }
+
+    if old_rt.multicore() != new_rt.multicore() {
+        changed.push("runtime.multicore");
+    }
+    if old_rt.threads() != new_rt.threads() {
+        changed.push("runtime.threads");
+        restart.push("runtime.threads");
+    }
+    if old_rt.async_workers() != new_rt.async_workers() {
+        changed.push("runtime.async_workers");
+        restart.push("runtime.async_workers");
+    }
+    if old_rt.blocking_max() != new_rt.blocking_max() {
+        changed.push("runtime.blocking_max");
+        restart.push("runtime.blocking_max");
+    }
+    if old_rt.keepalive_ms() != new_rt.keepalive_ms() {
+        changed.push("runtime.keepalive_ms");
+        restart.push("runtime.keepalive_ms");
+    }
+    if old_rt.parallel_min_items() != new_rt.parallel_min_items() {
+        changed.push("runtime.parallel_min_items");
+    }
+    if old_rt.shutdown_timeout_ms() != new_rt.shutdown_timeout_ms() {
+        changed.push("runtime.shutdown_timeout_ms");
+    }
+    if old_rt.serial_restarts() != new_rt.serial_restarts() {
+        changed.push("runtime.serial_restarts");
+    }
+    if old_rt.worker_ready_ms() != new_rt.worker_ready_ms() {
+        changed.push("runtime.worker_ready_ms");
+        restart.push("runtime.worker_ready_ms");
+    }
+    if old_rt.exit_flush_ms() != new_rt.exit_flush_ms() {
+        changed.push("runtime.exit_flush_ms");
+    }
+    if old_rt.gpu_fault_limit() != new_rt.gpu_fault_limit() {
+        changed.push("runtime.gpu_fault_limit");
+    }
+    if old_rt.gpu_fault_window_s() != new_rt.gpu_fault_window_s() {
+        changed.push("runtime.gpu_fault_window_s");
+    }
+    if old_rt.idle_poll_floor_ms() != new_rt.idle_poll_floor_ms() {
+        changed.push("runtime.idle_poll_floor_ms");
+    }
+    if old_rt.slow_poll_warn_ms() != new_rt.slow_poll_warn_ms() {
+        changed.push("runtime.slow_poll_warn_ms");
+    }
+
+    (changed, restart)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io;
