@@ -172,7 +172,7 @@ fn install_subscriber(
                     .with(fmt_layer)
                     .try_init()
                     .map_err(|source| InitError::Subscriber {
-                        source,
+                        source: Box::new(source),
                         trace: Trace::capture(),
                     })?;
                 Some(Box::new(move |format, ansi, span_events| {
@@ -184,7 +184,7 @@ fn install_subscriber(
                     .with(capture_clone)
                     .try_init()
                     .map_err(|source| InitError::Subscriber {
-                        source,
+                        source: Box::new(source),
                         trace: Trace::capture(),
                     })?;
                 None
@@ -204,7 +204,7 @@ fn install_subscriber(
                 .with(filter_layer)
                 .try_init()
                 .map_err(|source| InitError::Subscriber {
-                    source,
+                    source: Box::new(source),
                     trace: Trace::capture(),
                 })?;
 
@@ -225,7 +225,7 @@ fn install_subscriber(
                     .with(fmt_layer)
                     .try_init()
                     .map_err(|source| InitError::Subscriber {
-                        source,
+                        source: Box::new(source),
                         trace: Trace::capture(),
                     })?;
                 Some(Box::new(move |format, ansi, span_events| {
@@ -236,7 +236,7 @@ fn install_subscriber(
                     .with(filter_layer)
                     .try_init()
                     .map_err(|source| InitError::Subscriber {
-                        source,
+                        source: Box::new(source),
                         trace: Trace::capture(),
                     })?;
                 None
@@ -485,13 +485,13 @@ impl Runtime {
         };
 
         (self.reload_filter)(targets).map_err(|source| ApplyError::Reload {
-            source,
+            source: Box::new(source),
             trace: Trace::capture(),
         })?;
         if fmt_changed && let Some(reload_fmt) = &self.reload_fmt {
             reload_fmt(*log.format(), *log.ansi(), *log.span_events()).map_err(|source| {
                 ApplyError::Reload {
-                    source,
+                    source: Box::new(source),
                     trace: Trace::capture(),
                 }
             })?;
@@ -618,7 +618,9 @@ impl Runtime {
                     tracing::warn!(source = "debug", text = %text, error = %err, "malformed filter string");
                     return Err(ApplyError::InvalidFilter {
                         text: text.to_owned(),
-                        source: err.into_source(),
+                        source: err.into_source().map(|e| {
+                            Box::new(e) as Box<dyn std::error::Error + Send + Sync + 'static>
+                        }),
                         trace: Trace::capture(),
                     });
                 }
@@ -639,7 +641,7 @@ impl Runtime {
 
         // Invariant I9: `reload_filter` (`L7`) runs strictly outside `L5` (`self.inner`).
         (self.reload_filter)(targets).map_err(|source| ApplyError::Reload {
-            source,
+            source: Box::new(source),
             trace: Trace::capture(),
         })?;
         log::set_max_level(max_level);

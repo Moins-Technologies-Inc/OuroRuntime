@@ -22,7 +22,7 @@ pub enum InitError {
     Subscriber {
         /// Underlying subscriber initialisation error.
         #[source]
-        source: tracing_subscriber::util::TryInitError,
+        source: Box<dyn std::error::Error + Send + Sync + 'static>,
         /// Dev-build capture trace.
         trace: Trace,
     },
@@ -190,14 +190,14 @@ pub enum ApplyError {
         /// The rejected filter text.
         text: String,
         /// Underlying parser error (`None` when the filter string was empty).
-        source: Option<tracing_subscriber::filter::ParseError>,
+        source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
         /// Dev-build capture trace.
         trace: Trace,
     },
     /// Reloading the subscriber layer handle failed.
     Reload {
         /// Underlying reload handle error.
-        source: tracing_subscriber::reload::Error,
+        source: Box<dyn std::error::Error + Send + Sync + 'static>,
         /// Dev-build capture trace.
         trace: Trace,
     },
@@ -236,9 +236,9 @@ impl std::error::Error for ApplyError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::InvalidFilter { source, .. } => source
-                .as_ref()
+                .as_deref()
                 .map(|e| e as &(dyn std::error::Error + 'static)),
-            Self::Reload { source, .. } => Some(source),
+            Self::Reload { source, .. } => Some(&**source),
             Self::UnsupportedForKind { .. } => None,
         }
     }
