@@ -11,6 +11,7 @@ mod exec;
 mod init;
 mod job;
 pub mod log_setup;
+pub mod queue;
 mod redact;
 mod reentrancy;
 mod serial;
