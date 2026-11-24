@@ -68,6 +68,10 @@ criteria = "safe-to-deploy"
 version = "2.8.3"
 criteria = "safe-to-deploy"
 
+[[exemptions.mio]]
+version = "1.2.5"
+criteria = "safe-to-deploy"
+
 [[exemptions.nu-ansi-term]]
 version = "0.50.3"
 criteria = "safe-to-deploy"
@@ -120,6 +124,10 @@ criteria = "safe-to-deploy"
 version = "1.16.5"
 criteria = "safe-to-deploy"
 
+[[exemptions.socket2]]
+version = "0.6.5"
+criteria = "safe-to-deploy"
+
 [[exemptions.syn]]
 version = "3.0.10"
 criteria = "safe-to-deploy"
@@ -134,6 +142,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.thread_local]]
 version = "1.1.10"
+criteria = "safe-to-deploy"
+
+[[exemptions.tokio]]
+version = "1.54.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.toml_datetime]]
@@ -182,6 +194,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.valuable]]
 version = "0.1.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.wasi]]
+version = "0.11.1+wasi-snapshot-preview1"
 criteria = "safe-to-deploy"
 
 [[exemptions.windows-link]]
