@@ -11,6 +11,7 @@ mod exec;
 mod init;
 mod job;
 mod log_setup;
+mod panic_hook;
 pub mod queue;
 mod redact;
 mod reentrancy;
