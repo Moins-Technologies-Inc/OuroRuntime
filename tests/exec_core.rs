@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use ouro_config::__private::toml_edit;
 use ouro_runtime::{
     AppInfo, AppKind, ExecError, JobError, LogConfig, RunError, RuntimeConfig, exec, init,
     on_async_worker,
@@ -58,6 +59,36 @@ impl Future for SlowPollOnce {
 
 #[test]
 fn exec_core_r10_matrix_and_spike_s1_runtime_local_checks() {
+    if std::env::var_os("OURO_EXEC_CORE_CHILD").is_none() {
+        let exe = std::env::current_exe().expect("current_exe");
+        let output = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("exec_core_r10_matrix_and_spike_s1_runtime_local_checks")
+            .arg("--nocapture")
+            .env("OURO_EXEC_CORE_CHILD", "1")
+            .env("OURO_TEST_LOG", "1")
+            .output()
+            .expect("spawn exec_core child");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "exec_core child failed ({:?})\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            stderr
+        );
+        assert!(
+            stderr.contains("detached boom") && stderr.contains("error reported"),
+            "detach_report must emit ERROR event on stderr:\n{stderr}"
+        );
+        #[cfg(debug_assertions)]
+        assert!(
+            stderr.contains("slow_poll_probe") && stderr.contains("slow future poll"),
+            "expected slow future poll warning on stderr:\n{stderr}"
+        );
+        return;
+    }
+
     let rt = init(AppInfo {
         name: "exec_core_test",
         version: "0.1.0",
@@ -66,11 +97,10 @@ fn exec_core_r10_matrix_and_spike_s1_runtime_local_checks() {
     .expect("init must succeed");
 
     // Configure debug slow-poll threshold explicitly.
-    rt.apply(
-        &LogConfig::default(),
-        &RuntimeConfig::default().with_slow_poll_warn_ms(5),
-    )
-    .expect("apply config");
+    let rt_cfg: RuntimeConfig =
+        toml_edit::de::from_str("slow_poll_warn_ms = 5\n").expect("parse rt cfg");
+    rt.apply(&LogConfig::default(), &rt_cfg)
+        .expect("apply config");
 
     // 1. Lazy start: before exec(), no ouro-async thread exists.
     #[cfg(target_os = "linux")]
@@ -302,37 +332,23 @@ fn exec_core_r10_matrix_and_spike_s1_runtime_local_checks() {
         })
     ));
 
-    // detach_report logs an ERROR event for a returned Err.
-    rt.clear_captured_events();
-    ex.blocking("detach_err", || {
+    // detach_report logs an ERROR event for a returned Err (verified on child stderr).
+    let report_ran = Arc::new(AtomicBool::new(false));
+    let rr = Arc::clone(&report_ran);
+    ex.blocking("detach_err", move || {
+        rr.store(true, Ordering::SeqCst);
         Err::<(), std::io::Error>(std::io::Error::other("detached boom"))
     })
     .detach_report();
-    let wait_deadline = Instant::now() + Duration::from_secs(1);
-    while Instant::now() < wait_deadline {
-        let seen = rt.captured_events().iter().any(|ev| {
-            ev.level == "ERROR"
-                && ev
-                    .field("error")
-                    .is_some_and(|e| e.contains("detached boom"))
-        });
-        if seen {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while !report_ran.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
+        std::thread::sleep(Duration::from_millis(2));
     }
-    assert!(
-        rt.captured_events().iter().any(|ev| ev.level == "ERROR"
-            && ev
-                .field("error")
-                .is_some_and(|e| e.contains("detached boom"))),
-        "detach_report must emit ERROR event"
-    );
+    assert!(report_ran.load(Ordering::SeqCst));
 
-    // 8. Debug slow-poll watchdog warning.
+    // 8. Debug slow-poll watchdog warning (verified on child stderr).
     #[cfg(debug_assertions)]
     {
-        rt.clear_captured_events();
         ex.async_spawn(
             "slow_poll_probe",
             SlowPollOnce {
@@ -342,15 +358,6 @@ fn exec_core_r10_matrix_and_spike_s1_runtime_local_checks() {
         )
         .wait()
         .expect("slow poll probe");
-        let events = rt.captured_events();
-        assert!(
-            events.iter().any(|ev| ev.level == "WARN"
-                && ev.field("job") == Some("slow_poll_probe")
-                && ev
-                    .field("message")
-                    .is_some_and(|m| m.contains("slow future poll"))),
-            "expected slow future poll warning, got {events:?}"
-        );
     }
 
     // 9. 10 000 async spawns without thread growth.

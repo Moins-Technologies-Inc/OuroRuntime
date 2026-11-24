@@ -35,16 +35,8 @@ pub enum InitError {
 }
 
 impl InitError {
-    /// Return the captured trace when this variant carries one.
-    ///
-    /// ```
-    /// let err = ouro_runtime::InitError::AlreadyInitialised {
-    ///     trace: ouro_runtime::error::Trace::capture(),
-    /// };
-    /// assert!(err.trace().is_some());
-    /// ```
     #[must_use]
-    pub fn trace(&self) -> Option<&Trace> {
+    pub(crate) fn trace(&self) -> Option<&Trace> {
         match self {
             Self::AlreadyInitialised { trace }
             | Self::Subscriber { trace, .. }
@@ -89,13 +81,8 @@ pub enum ExecError {
 }
 
 impl ExecError {
-    /// Return the captured trace when this variant is a failure.
-    ///
-    /// ```
-    /// assert!(ouro_runtime::ExecError::ShuttingDown.trace().is_none());
-    /// ```
     #[must_use]
-    pub fn trace(&self) -> Option<&Trace> {
+    pub(crate) fn trace(&self) -> Option<&Trace> {
         match self {
             Self::NotInitialised { trace }
             | Self::Build { trace, .. }
@@ -145,13 +132,8 @@ pub enum JobError {
 }
 
 impl JobError {
-    /// Return the captured trace when this variant is a failure.
-    ///
-    /// ```
-    /// assert!(ouro_runtime::JobError::Timeout.trace().is_none());
-    /// ```
     #[must_use]
-    pub fn trace(&self) -> Option<&Trace> {
+    pub(crate) fn trace(&self) -> Option<&Trace> {
         match self {
             Self::Panicked { trace, .. } | Self::Reentrant { trace } => Some(trace),
             Self::Cancelled | Self::Timeout | Self::ShuttingDown => None,
@@ -196,13 +178,8 @@ pub enum RunError {
 }
 
 impl RunError {
-    /// Return the captured trace when this variant is a failure.
-    ///
-    /// ```
-    /// assert!(ouro_runtime::RunError::Timeout.trace().is_none());
-    /// ```
     #[must_use]
-    pub fn trace(&self) -> Option<&Trace> {
+    pub(crate) fn trace(&self) -> Option<&Trace> {
         match self {
             Self::Reentrant { trace } | Self::Panicked { trace } | Self::Io { trace, .. } => {
                 Some(trace)
@@ -245,17 +222,8 @@ pub enum ApplyError {
 }
 
 impl ApplyError {
-    /// Return the captured trace when this variant is a failure.
-    ///
-    /// ```
-    /// let err = ouro_runtime::ApplyError::Reload {
-    ///     detail: "gone".to_owned(),
-    ///     trace: ouro_runtime::error::Trace::capture(),
-    /// };
-    /// assert!(err.trace().is_some());
-    /// ```
     #[must_use]
-    pub fn trace(&self) -> Option<&Trace> {
+    pub(crate) fn trace(&self) -> Option<&Trace> {
         match self {
             Self::InvalidFilter { trace, .. }
             | Self::Reload { trace, .. }
@@ -282,13 +250,8 @@ pub enum RecvError {
 }
 
 impl RecvError {
-    /// Return the captured trace when this variant is a failure.
-    ///
-    /// ```
-    /// assert!(ouro_runtime::RecvError::Closed.trace().is_none());
-    /// ```
     #[must_use]
-    pub fn trace(&self) -> Option<&Trace> {
+    pub(crate) fn trace(&self) -> Option<&Trace> {
         match self {
             Self::Reentrant { trace } => Some(trace),
             Self::Closed | Self::Timeout => None,

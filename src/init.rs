@@ -14,9 +14,10 @@ use tracing_subscriber::util::SubscriberInitExt;
 use crate::config::{BudgetWarning, LogConfig, RuntimeConfig, ThreadBudget, derive_thread_budget};
 use crate::error::Trace;
 use crate::errors::{ApplyError, InitError, RunError};
+#[cfg(test)]
+use crate::log_setup::CapturedEvent;
 use crate::log_setup::{
-    CapturedEvent, TestCaptureLayer, effective_targets, max_log_level, parse_env_overrides,
-    parse_targets,
+    TestCaptureLayer, effective_targets, max_log_level, parse_env_overrides, parse_targets,
 };
 
 /// Static identity of the running Ouro application.
@@ -48,13 +49,8 @@ pub enum AppKind {
 }
 
 impl AppKind {
-    /// Lowercase label for structured logs and errors.
-    ///
-    /// ```
-    /// assert_eq!(ouro_runtime::AppKind::SystemDaemon.as_str(), "system_daemon");
-    /// ```
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Gui => "gui",
             Self::Tui => "tui",
@@ -128,6 +124,13 @@ struct RuntimeInner {
 /// Live runtime handle returned by [`init`].
 pub struct Runtime {
     inner: Mutex<RuntimeInner>,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "internal AppKind::Test capture layer; OQ-3 pending for ouro-test"
+        )
+    )]
     test_capture: Option<TestCaptureLayer>,
 }
 
@@ -609,28 +612,18 @@ impl Runtime {
         Ok(())
     }
 
-    /// Snapshot of events captured by the `AppKind::Test` in-memory sink.
-    ///
-    /// ```no_run
-    /// # let app = ouro_runtime::AppInfo { name: "demo", version: "0.1.0", kind: ouro_runtime::AppKind::Test };
-    /// # let rt = ouro_runtime::init(app).unwrap();
-    /// let _events = rt.captured_events();
-    /// ```
+    #[cfg(test)]
     #[must_use]
-    pub fn captured_events(&self) -> Vec<CapturedEvent> {
+    #[expect(dead_code, reason = "internal test hook; OQ-3 pending for ouro-test")]
+    pub(crate) fn captured_events(&self) -> Vec<CapturedEvent> {
         self.test_capture
             .as_ref()
             .map_or_else(Vec::new, TestCaptureLayer::snapshot)
     }
 
-    /// Clear events captured by the `AppKind::Test` in-memory sink.
-    ///
-    /// ```no_run
-    /// # let app = ouro_runtime::AppInfo { name: "demo", version: "0.1.0", kind: ouro_runtime::AppKind::Test };
-    /// # let rt = ouro_runtime::init(app).unwrap();
-    /// rt.clear_captured_events();
-    /// ```
-    pub fn clear_captured_events(&self) {
+    #[cfg(test)]
+    #[expect(dead_code, reason = "internal test hook; OQ-3 pending for ouro-test")]
+    pub(crate) fn clear_captured_events(&self) {
         if let Some(capture) = &self.test_capture {
             capture.clear();
         }

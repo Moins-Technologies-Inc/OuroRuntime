@@ -30,7 +30,7 @@ impl Trace {
     ///
     /// ```
     /// let trace = ouro_runtime::error::Trace::capture();
-    /// let _ = trace.is_captured();
+    /// let _ = format!("{trace}");
     /// ```
     #[must_use]
     #[inline(always)]
@@ -44,25 +44,15 @@ impl Trace {
         }
     }
 
-    /// Whether this trace holds a captured backtrace and span trace.
-    ///
-    /// ```
-    /// let trace = ouro_runtime::error::Trace::capture();
-    /// let _ = trace.is_captured();
-    /// ```
+    #[cfg(test)]
     #[must_use]
-    pub fn is_captured(&self) -> bool {
+    pub(crate) fn is_captured(&self) -> bool {
         cfg!(any(debug_assertions, feature = "error-trace"))
     }
 
-    /// The captured tracing span trace, when present.
-    ///
-    /// ```
-    /// let trace = ouro_runtime::error::Trace::capture();
-    /// let _ = trace.span_trace();
-    /// ```
+    #[cfg(test)]
     #[must_use]
-    pub fn span_trace(&self) -> Option<&tracing_error::SpanTrace> {
+    pub(crate) fn span_trace(&self) -> Option<&tracing_error::SpanTrace> {
         #[cfg(any(debug_assertions, feature = "error-trace"))]
         {
             Some(&self.inner.span_trace)
@@ -73,14 +63,9 @@ impl Trace {
         }
     }
 
-    /// The captured backtrace, when present.
-    ///
-    /// ```
-    /// let trace = ouro_runtime::error::Trace::capture();
-    /// let _ = trace.backtrace();
-    /// ```
+    #[cfg(test)]
     #[must_use]
-    pub fn backtrace(&self) -> Option<&std::backtrace::Backtrace> {
+    pub(crate) fn backtrace(&self) -> Option<&std::backtrace::Backtrace> {
         #[cfg(any(debug_assertions, feature = "error-trace"))]
         {
             Some(&self.inner.backtrace)
@@ -127,22 +112,14 @@ impl fmt::Display for Trace {
     }
 }
 
-impl std::error::Error for Trace {}
-
-/// Collect the human-readable `source()` chain and locate the first embedded [`Trace`].
+/// Collect the human-readable `source()` chain and locate the first embedded [`Trace`]
+/// from this crate's error enums.
 fn inspect_chain<'a>(err: &'a (dyn std::error::Error + 'static)) -> (String, Option<&'a Trace>) {
     let mut chain = String::new();
     let mut trace = None;
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
 
     while let Some(node) = current {
-        if let Some(direct_trace) = node.downcast_ref::<Trace>() {
-            if trace.is_none() {
-                trace = Some(direct_trace);
-            }
-            current = node.source();
-            continue;
-        }
         if trace.is_none() {
             trace = extract_known_trace(node);
         }
@@ -214,4 +191,27 @@ pub fn report_warn(err: &(dyn std::error::Error + 'static)) {
     #[cfg(not(any(debug_assertions, feature = "error-trace")))]
     let _ = trace;
     tracing::warn!(error = %err, chain = %chain, "error reported");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Trace;
+
+    #[test]
+    fn trace_internal_accessors_match_build_profile() {
+        let trace = Trace::capture();
+        #[cfg(any(debug_assertions, feature = "error-trace"))]
+        {
+            assert!(trace.is_captured());
+            assert!(trace.backtrace().is_some());
+            assert!(trace.span_trace().is_some());
+        }
+        #[cfg(not(any(debug_assertions, feature = "error-trace")))]
+        {
+            assert_eq!(std::mem::size_of::<Trace>(), 0);
+            assert!(!trace.is_captured());
+            assert!(trace.backtrace().is_none());
+            assert!(trace.span_trace().is_none());
+        }
+    }
 }

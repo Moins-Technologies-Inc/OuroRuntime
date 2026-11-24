@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use ouro_config::__private::toml_edit;
 use ouro_runtime::{
     AppInfo, AppKind, LogConfig, RuntimeConfig, SendError, exec, init, on_async_worker,
 };
@@ -239,11 +240,11 @@ fn serial_fifo_capacity_leftovers_restarts_drop_and_r10() {
 
     // 4. Panic restarts tested for runtime.serial_restarts = 0, 1, and 3.
     for restarts in [0_u8, 1_u8, 3_u8] {
-        rt.apply(
-            &LogConfig::default(),
-            &RuntimeConfig::default().with_serial_restarts(restarts),
-        )
-        .expect("apply serial_restarts");
+        let rt_cfg: RuntimeConfig =
+            toml_edit::de::from_str(&format!("serial_restarts = {restarts}\n"))
+                .expect("parse serial_restarts");
+        rt.apply(&LogConfig::default(), &rt_cfg)
+            .expect("apply serial_restarts");
 
         let ok_count = Arc::new(Mutex::new(0_u32));
         let ok_c = Arc::clone(&ok_count);

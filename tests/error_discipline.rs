@@ -97,18 +97,19 @@ fn redacted_never_leaks_inner_value() {
 #[test]
 fn trace_size_and_capture_depend_on_build_profile() {
     let trace = Trace::capture();
+    let rendered = format!("{trace}");
+    let debugged = format!("{trace:?}");
     #[cfg(any(debug_assertions, feature = "error-trace"))]
     {
-        assert!(trace.is_captured());
-        assert!(trace.backtrace().is_some());
-        assert!(trace.span_trace().is_some());
+        assert!(std::mem::size_of::<Trace>() > 0);
+        assert!(rendered.contains("backtrace:"), "got {rendered:?}");
+        assert!(debugged.contains("backtrace:"), "got {debugged:?}");
     }
     #[cfg(not(any(debug_assertions, feature = "error-trace")))]
     {
         assert_eq!(std::mem::size_of::<Trace>(), 0);
-        assert!(!trace.is_captured());
-        assert!(trace.backtrace().is_none());
-        assert!(trace.span_trace().is_none());
+        assert!(rendered.is_empty(), "got {rendered:?}");
+        assert_eq!(debugged, "<disabled>");
     }
 }
 

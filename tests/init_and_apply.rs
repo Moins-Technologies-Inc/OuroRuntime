@@ -1,9 +1,11 @@
 //! Process-level integration tests for `init`, `Runtime::apply`, `set_debug_filter`,
-//! `log` bridge, `log::max_level()`, and panic hook (CORE-010 acceptance 1, 2, 4, 6).
+//! `log` bridge, `log::max_level()`, and panic hook using only the planned public API
+//! (CORE-010 acceptance 1, 2, 4, 6; I1).
 
-use ouro_runtime::{
-    AppInfo, AppKind, ApplyError, InitError, Level, LogConfig, RuntimeConfig, TargetMap, init,
-};
+use std::process::Command;
+
+use ouro_config::__private::toml_edit;
+use ouro_runtime::{AppInfo, AppKind, ApplyError, InitError, LogConfig, RuntimeConfig, init};
 
 #[cfg(target_os = "linux")]
 fn thread_count() -> usize {
@@ -12,8 +14,54 @@ fn thread_count() -> usize {
         .count()
 }
 
+fn parse_log_cfg(toml: &str) -> LogConfig {
+    toml_edit::de::from_str(toml).expect("parse LogConfig")
+}
+
 #[test]
 fn init_apply_debug_filter_log_bridge_and_panic_hook() {
+    if std::env::var_os("OURO_INIT_CHILD").is_none() {
+        let exe = std::env::current_exe().expect("current_exe");
+        let output = Command::new(exe)
+            .arg("--exact")
+            .arg("init_apply_debug_filter_log_bridge_and_panic_hook")
+            .arg("--nocapture")
+            .env("OURO_INIT_CHILD", "1")
+            .env("OURO_TEST_LOG", "1")
+            .env_remove("OURO_LOG")
+            .env_remove("OURO_LOG_SINKS")
+            .env_remove("OURO_MULTICORE")
+            .output()
+            .expect("spawn init child");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child test failed ({:?})\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            stderr
+        );
+        assert!(
+            !stderr.contains("filtered out info event"),
+            "info event should be filtered at Error level:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("filtered out warn event"),
+            "warn event should be filtered at Error level:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("bridged log record"),
+            "expected bridged log event on stderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("panic-probe")
+                && stderr.contains("deliberate test panic payload")
+                && stderr.contains("panic captured"),
+            "expected structured panic ERROR event on stderr:\n{stderr}"
+        );
+        return;
+    }
+
     let rt = init(AppInfo {
         name: "init_test",
         version: "0.1.0",
@@ -34,44 +82,27 @@ fn init_apply_debug_filter_log_bridge_and_panic_hook() {
     );
 
     // Apply Warn base + Trace target -> log::max_level() must reflect Trace.
-    let mut filters = TargetMap::EMPTY;
-    filters.insert("ouro_ipc", Level::Trace);
-    let log_cfg = LogConfig::default()
-        .with_level(Level::Warn)
-        .with_filters(filters);
+    let log_cfg = parse_log_cfg("level = \"warn\"\n[filters]\nouro_ipc = \"trace\"\n");
     let applied = rt
         .apply(&log_cfg, &RuntimeConfig::default())
         .expect("apply must succeed");
     assert!(!applied.budget.parallel);
     assert_eq!(log::max_level(), log::LevelFilter::Trace);
 
-    // Apply Error only -> log::max_level() drops to Error, and info events are filtered out.
-    let err_only = LogConfig::default().with_level(Level::Error);
+    // Apply Error only -> log::max_level() drops to Error, and info/warn events are filtered out.
+    let err_only = parse_log_cfg("level = \"error\"\n");
     rt.apply(&err_only, &RuntimeConfig::default())
         .expect("apply error only");
     assert_eq!(log::max_level(), log::LevelFilter::Error);
 
-    rt.clear_captured_events();
-    tracing::info!("filtered out");
-    log::warn!("also filtered out");
-    assert!(
-        rt.captured_events().is_empty(),
-        "info/warn should be filtered at Error level"
-    );
+    tracing::info!("filtered out info event");
+    log::warn!("filtered out warn event");
 
     // Debug1 override to Debug enables log::info! through the log bridge.
     rt.set_debug_filter(Some("debug"))
         .expect("set debug filter");
     assert_eq!(log::max_level(), log::LevelFilter::Debug);
-    rt.clear_captured_events();
     log::info!("bridged log record");
-    let bridged = rt.captured_events();
-    assert!(
-        bridged.iter().any(|ev| ev
-            .field("message")
-            .is_some_and(|m| m.contains("bridged log record"))),
-        "expected bridged log event, got {bridged:?}"
-    );
 
     // Malformed debug filter returns InvalidFilter and keeps previous filter ("debug").
     let bad = rt.set_debug_filter(Some("ouro_ipc=notalevel"));
@@ -86,7 +117,6 @@ fn init_apply_debug_filter_log_bridge_and_panic_hook() {
     assert_eq!(log::max_level(), log::LevelFilter::Error);
 
     // Panic hook captures panics from any thread as an ERROR event with target "panic".
-    rt.clear_captured_events();
     let handle = std::thread::Builder::new()
         .name("panic-probe".to_owned())
         .spawn(|| {
@@ -95,28 +125,9 @@ fn init_apply_debug_filter_log_bridge_and_panic_hook() {
         .expect("spawn probe thread");
     assert!(handle.join().is_err());
 
-    let events = rt.captured_events();
-    let panic_ev = events
-        .iter()
-        .find(|ev| ev.target == "panic" && ev.level == "ERROR")
-        .unwrap_or_else(|| panic!("expected panic ERROR event, got {events:?}"));
-    assert_eq!(panic_ev.field("thread"), Some("panic-probe"));
-    assert!(
-        panic_ev
-            .field("payload")
-            .is_some_and(|p| p.contains("deliberate test panic payload")),
-        "missing payload in {panic_ev:?}"
-    );
-    assert!(
-        panic_ev.field("location").is_some(),
-        "missing location in {panic_ev:?}"
-    );
-
-    // Verify `init` itself spawned no runtime threads (only the test harness + current thread).
+    // Verify `init` itself spawned no runtime threads.
     #[cfg(target_os = "linux")]
     {
-        // Note: cargo test runs tests on a worker thread, so 2 threads (harness + test thread) is normal;
-        // verify no ouro-* threads exist after init alone.
         let count = thread_count();
         assert!(count >= 1);
         let comms: Vec<String> = std::fs::read_dir("/proc/self/task")

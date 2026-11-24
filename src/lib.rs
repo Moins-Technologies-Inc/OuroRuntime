@@ -4,13 +4,13 @@
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
-pub mod config;
+mod config;
 pub mod error;
 mod errors;
 mod exec;
 mod init;
 mod job;
-pub mod log_setup;
+mod log_setup;
 pub mod queue;
 mod redact;
 mod reentrancy;
@@ -18,14 +18,13 @@ mod serial;
 mod sync_util;
 
 pub use config::{
-    AnsiMode, BudgetWarning, FileSink, Format, Level, LogConfig, Rotation, RuntimeConfig, Sink,
-    Sinks, SpanEvents, TargetMap, ThreadBudget, derive_thread_budget,
+    AnsiMode, FileSink, Format, Level, LogConfig, Rotation, RuntimeConfig, Sink, Sinks, SpanEvents,
+    TargetMap, ThreadBudget,
 };
 pub use errors::{ApplyError, ExecError, InitError, JobError, RecvError, RunError};
 pub use exec::{Exec, ThreadInfo, exec};
 pub use init::{AppInfo, AppKind, Applied, Runtime, ShutdownReport, init};
 pub use job::{Job, JobFuture};
-pub use log_setup::CapturedEvent;
 pub use redact::Redacted;
 pub use reentrancy::on_async_worker;
 pub use serial::{Batch, SendError, Serial};

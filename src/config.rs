@@ -25,13 +25,8 @@ pub enum Level {
 }
 
 impl Level {
-    /// Compiled default level (`Debug` in debug builds, `Info` in release builds).
-    ///
-    /// ```
-    /// let _ = ouro_runtime::Level::default_for_build();
-    /// ```
     #[must_use]
-    pub const fn default_for_build() -> Self {
+    pub(crate) const fn default_for_build() -> Self {
         #[cfg(debug_assertions)]
         {
             Self::Debug
@@ -42,16 +37,8 @@ impl Level {
         }
     }
 
-    /// Convert to a `tracing_subscriber::filter::LevelFilter`.
-    ///
-    /// ```
-    /// assert_eq!(
-    ///     ouro_runtime::Level::Warn.to_tracing_filter(),
-    ///     tracing_subscriber::filter::LevelFilter::WARN,
-    /// );
-    /// ```
     #[must_use]
-    pub const fn to_tracing_filter(self) -> tracing_subscriber::filter::LevelFilter {
+    pub(crate) const fn to_tracing_filter(self) -> tracing_subscriber::filter::LevelFilter {
         match self {
             Self::Error => tracing_subscriber::filter::LevelFilter::ERROR,
             Self::Warn => tracing_subscriber::filter::LevelFilter::WARN,
@@ -61,29 +48,8 @@ impl Level {
         }
     }
 
-    /// Convert to a `log::LevelFilter`.
-    ///
-    /// ```
-    /// assert_eq!(ouro_runtime::Level::Info.to_log_filter(), log::LevelFilter::Info);
-    /// ```
     #[must_use]
-    pub const fn to_log_filter(self) -> log::LevelFilter {
-        match self {
-            Self::Error => log::LevelFilter::Error,
-            Self::Warn => log::LevelFilter::Warn,
-            Self::Info => log::LevelFilter::Info,
-            Self::Debug => log::LevelFilter::Debug,
-            Self::Trace => log::LevelFilter::Trace,
-        }
-    }
-
-    /// Lowercase string name of this level.
-    ///
-    /// ```
-    /// assert_eq!(ouro_runtime::Level::Debug.as_str(), "debug");
-    /// ```
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Error => "error",
             Self::Warn => "warn",
@@ -300,29 +266,16 @@ ouro_config::section! {
     }
 }
 
+#[cfg(test)]
 impl LogConfig {
-    /// Return a copy with `level` updated.
-    ///
-    /// ```
-    /// let cfg = ouro_runtime::LogConfig::default().with_level(ouro_runtime::Level::Warn);
-    /// assert_eq!(*cfg.level(), ouro_runtime::Level::Warn);
-    /// ```
     #[must_use]
-    pub fn with_level(mut self, level: Level) -> Self {
+    pub(crate) fn with_level(mut self, level: Level) -> Self {
         self.level = level;
         self
     }
 
-    /// Return a copy with `filters` updated.
-    ///
-    /// ```
-    /// let mut map = ouro_runtime::TargetMap::EMPTY;
-    /// map.insert("ouro_ipc", ouro_runtime::Level::Trace);
-    /// let cfg = ouro_runtime::LogConfig::default().with_filters(map);
-    /// assert_eq!(cfg.filters().len(), 1);
-    /// ```
     #[must_use]
-    pub fn with_filters(mut self, filters: TargetMap) -> Self {
+    pub(crate) fn with_filters(mut self, filters: TargetMap) -> Self {
         self.filters = filters;
         self
     }
@@ -362,76 +315,23 @@ ouro_config::section! {
     }
 }
 
+#[cfg(test)]
 impl RuntimeConfig {
-    /// Return a copy with `multicore` updated.
-    ///
-    /// ```
-    /// let cfg = ouro_runtime::RuntimeConfig::default().with_multicore(true);
-    /// assert!(*cfg.multicore());
-    /// ```
     #[must_use]
-    pub fn with_multicore(mut self, multicore: bool) -> Self {
+    pub(crate) fn with_multicore(mut self, multicore: bool) -> Self {
         self.multicore = multicore;
         self
     }
 
-    /// Return a copy with `threads` updated.
-    ///
-    /// ```
-    /// let cfg = ouro_runtime::RuntimeConfig::default().with_threads(4);
-    /// assert_eq!(*cfg.threads(), 4);
-    /// ```
     #[must_use]
-    pub fn with_threads(mut self, threads: u16) -> Self {
+    pub(crate) fn with_threads(mut self, threads: u16) -> Self {
         self.threads = threads;
         self
     }
 
-    /// Return a copy with `async_workers` updated.
-    ///
-    /// ```
-    /// let cfg = ouro_runtime::RuntimeConfig::default().with_async_workers(2);
-    /// assert_eq!(*cfg.async_workers(), 2);
-    /// ```
     #[must_use]
-    pub fn with_async_workers(mut self, async_workers: u16) -> Self {
+    pub(crate) fn with_async_workers(mut self, async_workers: u16) -> Self {
         self.async_workers = async_workers;
-        self
-    }
-
-    /// Return a copy with `serial_restarts` updated.
-    ///
-    /// ```
-    /// let cfg = ouro_runtime::RuntimeConfig::default().with_serial_restarts(3);
-    /// assert_eq!(*cfg.serial_restarts(), 3);
-    /// ```
-    #[must_use]
-    pub fn with_serial_restarts(mut self, serial_restarts: u8) -> Self {
-        self.serial_restarts = serial_restarts;
-        self
-    }
-
-    /// Return a copy with `slow_poll_warn_ms` updated.
-    ///
-    /// ```
-    /// let cfg = ouro_runtime::RuntimeConfig::default().with_slow_poll_warn_ms(20);
-    /// assert_eq!(*cfg.slow_poll_warn_ms(), 20);
-    /// ```
-    #[must_use]
-    pub fn with_slow_poll_warn_ms(mut self, slow_poll_warn_ms: u32) -> Self {
-        self.slow_poll_warn_ms = slow_poll_warn_ms;
-        self
-    }
-
-    /// Return a copy with `shutdown_timeout_ms` updated.
-    ///
-    /// ```
-    /// let cfg = ouro_runtime::RuntimeConfig::default().with_shutdown_timeout_ms(250);
-    /// assert_eq!(*cfg.shutdown_timeout_ms(), 250);
-    /// ```
-    #[must_use]
-    pub fn with_shutdown_timeout_ms(mut self, shutdown_timeout_ms: u32) -> Self {
-        self.shutdown_timeout_ms = shutdown_timeout_ms;
         self
     }
 }
@@ -447,33 +347,17 @@ pub struct ThreadBudget {
     pub async_workers: NonZeroUsize,
 }
 
-/// Warnings produced when deriving a [`ThreadBudget`].
+/// Internal warnings produced when deriving a [`ThreadBudget`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BudgetWarning {
-    /// `runtime.multicore` was requested without the `multicore` Cargo feature.
+pub(crate) enum BudgetWarning {
     MulticoreFeatureOff,
-    /// `runtime.async_workers > 1` was requested without the `multicore` Cargo feature.
     AsyncWorkersFeatureOff,
 }
 
 /// Derive a [`ThreadBudget`] from configuration, compile-time feature state,
 /// environment override, and host parallelism probe.
-///
-/// ```
-/// use std::num::NonZeroUsize;
-/// let rt = ouro_runtime::RuntimeConfig::default();
-/// let (budget, warnings) = ouro_runtime::derive_thread_budget(
-///     &rt,
-///     false,
-///     None,
-///     Ok(NonZeroUsize::MIN),
-/// );
-/// assert!(!budget.parallel);
-/// assert_eq!(budget.cpu_ceiling.get(), 1);
-/// assert!(warnings.is_empty());
-/// ```
 #[must_use]
-pub fn derive_thread_budget(
+pub(crate) fn derive_thread_budget(
     rt: &RuntimeConfig,
     multicore_compiled: bool,
     env_multicore: Option<bool>,
@@ -523,4 +407,61 @@ pub fn derive_thread_budget(
         },
         warnings,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::num::NonZeroUsize;
+
+    use super::{BudgetWarning, RuntimeConfig, derive_thread_budget};
+
+    #[test]
+    fn thread_budget_derivation_handles_feature_off_cap_and_probe_failure() {
+        let rt = RuntimeConfig::default()
+            .with_multicore(true)
+            .with_async_workers(4);
+
+        let (budget_off, warnings_off) =
+            derive_thread_budget(&rt, false, None, Ok(NonZeroUsize::new(32).unwrap()));
+        assert!(!budget_off.parallel);
+        assert_eq!(budget_off.cpu_ceiling.get(), 1);
+        assert_eq!(budget_off.async_workers.get(), 1);
+        assert_eq!(
+            warnings_off,
+            vec![
+                BudgetWarning::MulticoreFeatureOff,
+                BudgetWarning::AsyncWorkersFeatureOff,
+            ]
+        );
+
+        let (budget_capped, warnings_on) =
+            derive_thread_budget(&rt, true, None, Ok(NonZeroUsize::new(32).unwrap()));
+        assert!(budget_capped.parallel);
+        assert_eq!(budget_capped.cpu_ceiling.get(), 8);
+        assert_eq!(budget_capped.async_workers.get(), 4);
+        assert!(warnings_on.is_empty());
+
+        let (budget_err, _) =
+            derive_thread_budget(&rt, true, None, Err(io::Error::other("probe failed")));
+        assert!(!budget_err.parallel);
+        assert_eq!(budget_err.cpu_ceiling.get(), 1);
+
+        let rt_explicit = RuntimeConfig::default()
+            .with_multicore(true)
+            .with_threads(6);
+        let (budget_env_off, _) = derive_thread_budget(
+            &rt_explicit,
+            true,
+            Some(false),
+            Ok(NonZeroUsize::new(16).unwrap()),
+        );
+        assert!(!budget_env_off.parallel);
+        assert_eq!(budget_env_off.cpu_ceiling.get(), 1);
+
+        let (budget_explicit, _) =
+            derive_thread_budget(&rt_explicit, true, None, Ok(NonZeroUsize::new(16).unwrap()));
+        assert!(budget_explicit.parallel);
+        assert_eq!(budget_explicit.cpu_ceiling.get(), 6);
+    }
 }

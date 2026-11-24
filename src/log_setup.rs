@@ -11,30 +11,18 @@ use tracing_subscriber::filter::{LevelFilter, Targets};
 use crate::AppKind;
 use crate::config::LogConfig;
 
-/// One tracing event captured by the in-memory `AppKind::Test` sink.
+/// One tracing event captured by the internal `AppKind::Test` in-memory sink.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CapturedEvent {
-    /// Event severity (`"ERROR"`, `"WARN"`, `"INFO"`, `"DEBUG"`, `"TRACE"`).
-    pub level: String,
-    /// Event target path.
-    pub target: String,
-    /// Recorded structured fields `(name, formatted_value)`.
-    pub fields: Vec<(String, String)>,
+pub(crate) struct CapturedEvent {
+    pub(crate) level: String,
+    pub(crate) target: String,
+    pub(crate) fields: Vec<(String, String)>,
 }
 
+#[cfg(test)]
 impl CapturedEvent {
-    /// Look up the first recorded value of field `name`.
-    ///
-    /// ```
-    /// let ev = ouro_runtime::CapturedEvent {
-    ///     level: "INFO".to_owned(),
-    ///     target: "demo".to_owned(),
-    ///     fields: vec![("message".to_owned(), "hello".to_owned())],
-    /// };
-    /// assert_eq!(ev.field("message"), Some("hello"));
-    /// ```
     #[must_use]
-    pub fn field(&self, name: &str) -> Option<&str> {
+    pub(crate) fn field(&self, name: &str) -> Option<&str> {
         self.fields
             .iter()
             .find(|(k, _)| k == name)
@@ -44,32 +32,16 @@ impl CapturedEvent {
 
 /// Environment overrides parsed once at `init`.
 #[derive(Debug, Default)]
-pub struct EnvOverrides {
-    /// Parsed `OURO_LOG` targets filter, when valid and allowed for the app kind.
-    pub log_filter: Option<Targets>,
-    /// Raw malformed `OURO_LOG` string, when rejected.
-    pub log_filter_invalid: Option<String>,
-    /// Raw `OURO_LOG_SINKS` string, when present and allowed.
-    pub log_sinks: Option<String>,
-    /// Parsed `OURO_MULTICORE` boolean (`0`/`1`/`true`/`false`), when valid and allowed.
-    pub multicore: Option<bool>,
-    /// `OURO_*` variable names present in the environment but ignored for `SystemDaemon`.
-    pub ignored_for_system: Vec<&'static str>,
-    /// `OURO_*` variable names actually read and applied.
-    pub applied_names: Vec<&'static str>,
+pub(crate) struct EnvOverrides {
+    pub(crate) log_filter: Option<Targets>,
+    pub(crate) log_filter_invalid: Option<String>,
+    pub(crate) log_sinks: Option<String>,
+    pub(crate) multicore: Option<bool>,
+    pub(crate) ignored_for_system: Vec<&'static str>,
+    pub(crate) applied_names: Vec<&'static str>,
 }
 
-/// Parse a `Targets` directive string (for `OURO_LOG` or `set_debug_filter`).
-///
-/// ```
-/// let parsed = ouro_runtime::log_setup::parse_targets("info,ouro_ipc=trace")?;
-/// assert_eq!(
-///     ouro_runtime::log_setup::max_log_level(&parsed),
-///     log::LevelFilter::Trace,
-/// );
-/// # Ok::<(), String>(())
-/// ```
-pub fn parse_targets(text: &str) -> Result<Targets, String> {
+pub(crate) fn parse_targets(text: &str) -> Result<Targets, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("filter string must not be empty".to_owned());
@@ -77,18 +49,8 @@ pub fn parse_targets(text: &str) -> Result<Targets, String> {
     Targets::from_str(trimmed).map_err(|err| err.to_string())
 }
 
-/// Build `Targets` from a [`LogConfig`].
-///
-/// ```
-/// let cfg = ouro_runtime::LogConfig::default().with_level(ouro_runtime::Level::Warn);
-/// let targets = ouro_runtime::log_setup::build_targets(&cfg);
-/// assert_eq!(
-///     ouro_runtime::log_setup::max_log_level(&targets),
-///     log::LevelFilter::Warn,
-/// );
-/// ```
 #[must_use]
-pub fn build_targets(config: &LogConfig) -> Targets {
+pub(crate) fn build_targets(config: &LogConfig) -> Targets {
     let mut targets = Targets::new().with_default(config.level().to_tracing_filter());
     for (target, level) in config.filters().iter() {
         targets = targets.with_target(target, level.to_tracing_filter());
@@ -96,19 +58,8 @@ pub fn build_targets(config: &LogConfig) -> Targets {
     targets
 }
 
-/// Resolve the effective `Targets` following precedence:
-/// `Debug1` > `OURO_LOG` > `LogConfig` (which carries config files > compiled defaults).
-///
-/// ```
-/// let cfg = ouro_runtime::LogConfig::default().with_level(ouro_runtime::Level::Error);
-/// let targets = ouro_runtime::log_setup::effective_targets(None, None, &cfg);
-/// assert_eq!(
-///     ouro_runtime::log_setup::max_log_level(&targets),
-///     log::LevelFilter::Error,
-/// );
-/// ```
 #[must_use]
-pub fn effective_targets(
+pub(crate) fn effective_targets(
     debug_override: Option<&Targets>,
     env_override: Option<&Targets>,
     config: &LogConfig,
@@ -133,17 +84,8 @@ const fn tracing_to_log_level(level: LevelFilter) -> log::LevelFilter {
     }
 }
 
-/// Compute the most verbose `log::LevelFilter` enabled by `targets`.
-///
-/// ```
-/// use tracing_subscriber::filter::{LevelFilter, Targets};
-/// let targets = Targets::new()
-///     .with_default(LevelFilter::WARN)
-///     .with_target("ouro_ipc", LevelFilter::TRACE);
-/// assert_eq!(ouro_runtime::log_setup::max_log_level(&targets), log::LevelFilter::Trace);
-/// ```
 #[must_use]
-pub fn max_log_level(targets: &Targets) -> log::LevelFilter {
+pub(crate) fn max_log_level(targets: &Targets) -> log::LevelFilter {
     let mut max = targets
         .default_level()
         .map_or(log::LevelFilter::Off, tracing_to_log_level);
@@ -164,19 +106,8 @@ fn parse_bool_env(raw: &str) -> Option<bool> {
     }
 }
 
-/// Parse `OURO_LOG`, `OURO_LOG_SINKS`, and `OURO_MULTICORE` using `env_lookup`.
-///
-/// `AppKind::SystemDaemon` ignores all `OURO_*` environment variables (ruling R9).
-///
-/// ```
-/// let overrides = ouro_runtime::log_setup::parse_env_overrides(
-///     ouro_runtime::AppKind::Cli,
-///     |_| None,
-/// );
-/// assert!(overrides.applied_names.is_empty());
-/// ```
 #[must_use]
-pub fn parse_env_overrides(
+pub(crate) fn parse_env_overrides(
     kind: AppKind,
     env_lookup: impl Fn(&str) -> Option<String>,
 ) -> EnvOverrides {
@@ -227,6 +158,7 @@ pub(crate) struct TestCaptureLayer {
     events: Arc<Mutex<Vec<CapturedEvent>>>,
 }
 
+#[cfg(test)]
 impl TestCaptureLayer {
     pub(crate) fn snapshot(&self) -> Vec<CapturedEvent> {
         self.events
@@ -272,5 +204,99 @@ impl<S: tracing::Subscriber> Layer<S> for TestCaptureLayer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(captured);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing_subscriber::filter::LevelFilter;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    use super::{
+        TestCaptureLayer, build_targets, effective_targets, max_log_level, parse_env_overrides,
+        parse_targets,
+    };
+    use crate::{AppKind, Level, LogConfig, TargetMap};
+
+    #[test]
+    fn targets_parsing_accepts_valid_and_rejects_malformed() {
+        let parsed = parse_targets("warn,ouro_ipc=trace,wgpu_core=error").expect("valid directive");
+        assert_eq!(parsed.default_level(), Some(LevelFilter::WARN));
+        assert_eq!(max_log_level(&parsed), log::LevelFilter::Trace);
+
+        for bad in ["", "   ", "ouro_ipc=notalevel", "===bad==="] {
+            assert!(parse_targets(bad).is_err(), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn precedence_table_debug_gt_env_gt_config_gt_defaults() {
+        let mut filters = TargetMap::EMPTY;
+        filters.insert("ouro_ipc", Level::Debug);
+        let cfg = LogConfig::default()
+            .with_level(Level::Warn)
+            .with_filters(filters);
+
+        let from_cfg = effective_targets(None, None, &cfg);
+        assert_eq!(from_cfg.default_level(), Some(LevelFilter::WARN));
+        assert_eq!(max_log_level(&from_cfg), log::LevelFilter::Debug);
+
+        let env_t = parse_targets("error,ouro_gpu=trace").expect("env");
+        let from_env = effective_targets(None, Some(&env_t), &cfg);
+        assert_eq!(from_env.default_level(), Some(LevelFilter::ERROR));
+        assert_eq!(max_log_level(&from_env), log::LevelFilter::Trace);
+
+        let dbg_t = parse_targets("info").expect("debug");
+        let from_dbg = effective_targets(Some(&dbg_t), Some(&env_t), &cfg);
+        assert_eq!(from_dbg.default_level(), Some(LevelFilter::INFO));
+        assert_eq!(max_log_level(&from_dbg), log::LevelFilter::Info);
+
+        let default_targets = build_targets(&LogConfig::default());
+        assert_eq!(
+            default_targets.default_level(),
+            Some(Level::default_for_build().to_tracing_filter())
+        );
+    }
+
+    #[test]
+    fn system_daemon_ignores_all_ouro_env_vars() {
+        let lookup = |k: &str| match k {
+            "OURO_LOG" => Some("trace".to_owned()),
+            "OURO_LOG_SINKS" => Some("stderr".to_owned()),
+            "OURO_MULTICORE" => Some("1".to_owned()),
+            _ => None,
+        };
+
+        let sys = parse_env_overrides(AppKind::SystemDaemon, lookup);
+        assert!(sys.log_filter.is_none());
+        assert!(sys.log_sinks.is_none());
+        assert!(sys.multicore.is_none());
+        assert!(sys.applied_names.is_empty());
+        assert_eq!(
+            sys.ignored_for_system,
+            vec!["OURO_LOG", "OURO_LOG_SINKS", "OURO_MULTICORE"]
+        );
+
+        let gui = parse_env_overrides(AppKind::Gui, lookup);
+        assert!(gui.log_filter.is_some());
+        assert_eq!(gui.log_sinks.as_deref(), Some("stderr"));
+        assert_eq!(gui.multicore, Some(true));
+        assert!(gui.ignored_for_system.is_empty());
+        assert_eq!(gui.applied_names.len(), 3);
+    }
+
+    #[test]
+    fn test_capture_layer_records_and_clears_events() {
+        let layer = TestCaptureLayer::default();
+        let sub = tracing_subscriber::registry().with(layer.clone());
+        tracing::subscriber::with_default(sub, || {
+            tracing::info!(answer = 42_u32, "hello capture");
+        });
+        let events = layer.snapshot();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].level, "INFO");
+        assert_eq!(events[0].field("message"), Some("hello capture"));
+        layer.clear();
+        assert!(layer.snapshot().is_empty());
     }
 }
