@@ -1,15 +1,35 @@
 //! Tracing filter parsing, precedence resolution, `log` max-level calculation, and test capture.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
+use thiserror::Error;
 use tracing::field::{Field, Visit};
 use tracing_subscriber::Layer;
-use tracing_subscriber::filter::{LevelFilter, Targets};
+use tracing_subscriber::filter::{LevelFilter, ParseError, Targets};
 
 use crate::AppKind;
 use crate::config::LogConfig;
+
+/// Typed error returned by [`parse_targets`] (invariant I2).
+#[derive(Debug, Error)]
+pub(crate) enum FilterParseError {
+    #[error("filter string must not be empty")]
+    Empty,
+    #[error(transparent)]
+    Syntax(#[from] ParseError),
+}
+
+impl FilterParseError {
+    pub(crate) fn into_source(self) -> Option<ParseError> {
+        match self {
+            Self::Empty => None,
+            Self::Syntax(err) => Some(err),
+        }
+    }
+}
 
 /// One tracing event captured by the internal `AppKind::Test` in-memory sink.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,19 +54,20 @@ impl CapturedEvent {
 #[derive(Debug, Default)]
 pub(crate) struct EnvOverrides {
     pub(crate) log_filter: Option<Targets>,
-    pub(crate) log_filter_invalid: Option<String>,
+    pub(crate) log_filter_invalid: Option<(String, FilterParseError)>,
     pub(crate) log_sinks: Option<String>,
     pub(crate) multicore: Option<bool>,
     pub(crate) ignored_for_system: Vec<&'static str>,
+    pub(crate) non_unicode_names: Vec<&'static str>,
     pub(crate) applied_names: Vec<&'static str>,
 }
 
-pub(crate) fn parse_targets(text: &str) -> Result<Targets, String> {
+pub(crate) fn parse_targets(text: &str) -> Result<Targets, FilterParseError> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Err("filter string must not be empty".to_owned());
+        return Err(FilterParseError::Empty);
     }
-    Targets::from_str(trimmed).map_err(|err| err.to_string())
+    Targets::from_str(trimmed).map_err(FilterParseError::Syntax)
 }
 
 #[must_use]
@@ -106,10 +127,25 @@ fn parse_bool_env(raw: &str) -> Option<bool> {
     }
 }
 
+fn read_utf8_env(
+    name: &'static str,
+    env_lookup: &impl Fn(&str) -> Option<OsString>,
+    non_unicode: &mut Vec<&'static str>,
+) -> Option<String> {
+    let raw = env_lookup(name)?;
+    match raw.into_string() {
+        Ok(text) => Some(text),
+        Err(_) => {
+            non_unicode.push(name);
+            None
+        }
+    }
+}
+
 #[must_use]
 pub(crate) fn parse_env_overrides(
     kind: AppKind,
-    env_lookup: impl Fn(&str) -> Option<String>,
+    env_lookup: impl Fn(&str) -> Option<OsString>,
 ) -> EnvOverrides {
     const NAMES: [&str; 3] = ["OURO_LOG", "OURO_LOG_SINKS", "OURO_MULTICORE"];
 
@@ -123,26 +159,27 @@ pub(crate) fn parse_env_overrides(
         return out;
     }
 
-    if let Some(raw_log) = env_lookup("OURO_LOG") {
+    if let Some(raw_log) = read_utf8_env("OURO_LOG", &env_lookup, &mut out.non_unicode_names) {
         match parse_targets(&raw_log) {
             Ok(targets) => {
                 out.log_filter = Some(targets);
                 out.applied_names.push("OURO_LOG");
             }
-            Err(_) => {
-                out.log_filter_invalid = Some(raw_log);
+            Err(err) => {
+                out.log_filter_invalid = Some((raw_log, err));
             }
         }
     }
 
-    if let Some(raw_sinks) = env_lookup("OURO_LOG_SINKS")
+    if let Some(raw_sinks) =
+        read_utf8_env("OURO_LOG_SINKS", &env_lookup, &mut out.non_unicode_names)
         && !raw_sinks.trim().is_empty()
     {
         out.log_sinks = Some(raw_sinks);
         out.applied_names.push("OURO_LOG_SINKS");
     }
 
-    if let Some(raw_mc) = env_lookup("OURO_MULTICORE")
+    if let Some(raw_mc) = read_utf8_env("OURO_MULTICORE", &env_lookup, &mut out.non_unicode_names)
         && let Some(val) = parse_bool_env(&raw_mc)
     {
         out.multicore = Some(val);
@@ -209,12 +246,16 @@ impl<S: tracing::Subscriber> Layer<S> for TestCaptureLayer {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt;
+
     use tracing_subscriber::filter::LevelFilter;
     use tracing_subscriber::layer::SubscriberExt;
 
     use super::{
-        TestCaptureLayer, build_targets, effective_targets, max_log_level, parse_env_overrides,
-        parse_targets,
+        FilterParseError, TestCaptureLayer, build_targets, effective_targets, max_log_level,
+        parse_env_overrides, parse_targets,
     };
     use crate::{AppKind, Level, LogConfig, TargetMap};
 
@@ -224,8 +265,13 @@ mod tests {
         assert_eq!(parsed.default_level(), Some(LevelFilter::WARN));
         assert_eq!(max_log_level(&parsed), log::LevelFilter::Trace);
 
-        for bad in ["", "   ", "ouro_ipc=notalevel", "===bad==="] {
-            assert!(parse_targets(bad).is_err(), "must reject {bad:?}");
+        assert!(matches!(parse_targets(""), Err(FilterParseError::Empty)));
+        assert!(matches!(parse_targets("   "), Err(FilterParseError::Empty)));
+        for bad in ["ouro_ipc=notalevel", "===bad==="] {
+            assert!(
+                matches!(parse_targets(bad), Err(FilterParseError::Syntax(_))),
+                "must reject {bad:?} with Syntax"
+            );
         }
     }
 
@@ -259,11 +305,11 @@ mod tests {
     }
 
     #[test]
-    fn system_daemon_ignores_all_ouro_env_vars() {
+    fn system_daemon_ignores_all_ouro_env_vars_and_flags_non_unicode() {
         let lookup = |k: &str| match k {
-            "OURO_LOG" => Some("trace".to_owned()),
-            "OURO_LOG_SINKS" => Some("stderr".to_owned()),
-            "OURO_MULTICORE" => Some("1".to_owned()),
+            "OURO_LOG" => Some(OsString::from("trace")),
+            "OURO_LOG_SINKS" => Some(OsString::from("stderr")),
+            "OURO_MULTICORE" => Some(OsString::from("1")),
             _ => None,
         };
 
@@ -283,6 +329,19 @@ mod tests {
         assert_eq!(gui.multicore, Some(true));
         assert!(gui.ignored_for_system.is_empty());
         assert_eq!(gui.applied_names.len(), 3);
+
+        #[cfg(unix)]
+        {
+            let bad_utf8 = parse_env_overrides(AppKind::Cli, |k| {
+                if k == "OURO_LOG" {
+                    Some(OsString::from_vec(vec![0xFF, 0xFE]))
+                } else {
+                    None
+                }
+            });
+            assert_eq!(bad_utf8.non_unicode_names, vec!["OURO_LOG"]);
+            assert!(bad_utf8.log_filter.is_none());
+        }
     }
 
     #[test]

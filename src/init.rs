@@ -84,7 +84,7 @@ pub struct ShutdownReport {
     pub error: Option<RunError>,
 }
 
-type ReloadFn = Box<dyn Fn(Targets) -> Result<(), String> + Send + Sync>;
+type ReloadFn = Box<dyn Fn(Targets) -> Result<(), reload::Error> + Send + Sync>;
 
 pub(crate) struct ProcessState {
     #[expect(dead_code, reason = "read by slice 3 relaunch and gpu_faults")]
@@ -205,8 +205,8 @@ fn install_subscriber(
                     .with(capture_clone)
                     .with(fmt_layer)
                     .try_init()
-                    .map_err(|err| InitError::Subscriber {
-                        detail: err.to_string(),
+                    .map_err(|source| InitError::Subscriber {
+                        source,
                         trace: Trace::capture(),
                     })?;
             } else {
@@ -214,14 +214,13 @@ fn install_subscriber(
                     .with(filter_layer)
                     .with(capture_clone)
                     .try_init()
-                    .map_err(|err| InitError::Subscriber {
-                        detail: err.to_string(),
+                    .map_err(|source| InitError::Subscriber {
+                        source,
                         trace: Trace::capture(),
                     })?;
             }
 
-            let reload_fn: ReloadFn =
-                Box::new(move |targets| handle.reload(targets).map_err(|err| err.to_string()));
+            let reload_fn: ReloadFn = Box::new(move |targets| handle.reload(targets));
             Ok((reload_fn, Some(capture)))
         }
         AppKind::Tui => {
@@ -234,13 +233,12 @@ fn install_subscriber(
             registry
                 .with(filter_layer)
                 .try_init()
-                .map_err(|err| InitError::Subscriber {
-                    detail: err.to_string(),
+                .map_err(|source| InitError::Subscriber {
+                    source,
                     trace: Trace::capture(),
                 })?;
 
-            let reload_fn: ReloadFn =
-                Box::new(move |targets| handle.reload(targets).map_err(|err| err.to_string()));
+            let reload_fn: ReloadFn = Box::new(move |targets| handle.reload(targets));
             Ok((reload_fn, None))
         }
         AppKind::Gui | AppKind::Cli | AppKind::UserDaemon | AppKind::SystemDaemon => {
@@ -256,13 +254,12 @@ fn install_subscriber(
                 .with(filter_layer)
                 .with(fmt_layer)
                 .try_init()
-                .map_err(|err| InitError::Subscriber {
-                    detail: err.to_string(),
+                .map_err(|source| InitError::Subscriber {
+                    source,
                     trace: Trace::capture(),
                 })?;
 
-            let reload_fn: ReloadFn =
-                Box::new(move |targets| handle.reload(targets).map_err(|err| err.to_string()));
+            let reload_fn: ReloadFn = Box::new(move |targets| handle.reload(targets));
             Ok((reload_fn, None))
         }
     }
@@ -291,9 +288,22 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
         });
     }
 
-    let env = parse_env_overrides(app.kind, |k| std::env::var(k).ok());
-    let test_log_stderr =
-        app.kind == AppKind::Test && std::env::var("OURO_TEST_LOG").is_ok_and(|v| v == "1");
+    let env = parse_env_overrides(app.kind, |k| std::env::var_os(k));
+    let mut non_unicode_test_log = false;
+    let test_log_stderr = if app.kind == AppKind::Test {
+        match std::env::var_os("OURO_TEST_LOG") {
+            Some(raw) => match raw.into_string() {
+                Ok(val) => val == "1",
+                Err(_) => {
+                    non_unicode_test_log = true;
+                    false
+                }
+            },
+            None => false,
+        }
+    } else {
+        false
+    };
 
     let log_cfg = LogConfig::default();
     let rt_cfg = RuntimeConfig::default();
@@ -335,8 +345,17 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
         tracing::debug!("process state already populated");
     }
 
-    if let Some(bad) = &env.log_filter_invalid {
-        tracing::warn!(source = "env", text = %bad, "malformed filter string");
+    if let Some((bad, err)) = &env.log_filter_invalid {
+        tracing::warn!(source = "env", text = %bad, error = %err, "malformed filter string");
+    }
+    for name in &env.non_unicode_names {
+        tracing::warn!(var = name, "ignoring non-UTF-8 OURO_* environment variable");
+    }
+    if non_unicode_test_log {
+        tracing::warn!(
+            var = "OURO_TEST_LOG",
+            "ignoring non-UTF-8 OURO_* environment variable"
+        );
     }
     if !env.ignored_for_system.is_empty() {
         tracing::debug!(
@@ -387,6 +406,13 @@ fn emit_budget_warning(warning: BudgetWarning) {
                 reason = "feature_off",
                 setting = "runtime.async_workers",
                 "async_workers > 1 requested without multicore feature"
+            );
+        }
+        BudgetWarning::ParallelismProbeFailed(source) => {
+            tracing::warn!(
+                error = %source,
+                setting = "runtime.threads",
+                "available_parallelism probe failed; defaulting cpu_ceiling to 1"
             );
         }
     }
@@ -500,8 +526,8 @@ impl Runtime {
             effective_targets(guard.debug_filter.as_ref(), guard.env_filter.as_ref(), log);
         let max_level = max_log_level(&targets);
 
-        (guard.reload)(targets).map_err(|detail| ApplyError::Reload {
-            detail,
+        (guard.reload)(targets).map_err(|source| ApplyError::Reload {
+            source,
             trace: Trace::capture(),
         })?;
         log::set_max_level(max_level);
@@ -587,12 +613,12 @@ impl Runtime {
         let parsed = match filter {
             Some(text) => match parse_targets(text) {
                 Ok(t) => Some(t),
-                Err(detail) => {
+                Err(err) => {
                     drop(guard);
-                    tracing::warn!(source = "debug", text = %text, "malformed filter string");
+                    tracing::warn!(source = "debug", text = %text, error = %err, "malformed filter string");
                     return Err(ApplyError::InvalidFilter {
                         text: text.to_owned(),
-                        detail,
+                        source: err.into_source(),
                         trace: Trace::capture(),
                     });
                 }
@@ -603,8 +629,8 @@ impl Runtime {
         let targets = effective_targets(parsed.as_ref(), guard.env_filter.as_ref(), &guard.log_cfg);
         let max_level = max_log_level(&targets);
 
-        (guard.reload)(targets).map_err(|detail| ApplyError::Reload {
-            detail,
+        (guard.reload)(targets).map_err(|source| ApplyError::Reload {
+            source,
             trace: Trace::capture(),
         })?;
         log::set_max_level(max_level);

@@ -104,13 +104,23 @@ fn init_apply_debug_filter_log_bridge_and_panic_hook() {
     assert_eq!(log::max_level(), log::LevelFilter::Debug);
     log::info!("bridged log record");
 
-    // Malformed debug filter returns InvalidFilter and keeps previous filter ("debug").
+    // Malformed debug filter returns InvalidFilter preserving typed source() and keeps previous filter ("debug").
     let bad = rt.set_debug_filter(Some("ouro_ipc=notalevel"));
+    let bad_err = bad.expect_err("expected InvalidFilter");
     assert!(
-        matches!(bad, Err(ApplyError::InvalidFilter { .. })),
-        "expected InvalidFilter, got {bad:?}"
+        matches!(bad_err, ApplyError::InvalidFilter { .. }),
+        "expected InvalidFilter, got {bad_err:?}"
+    );
+    assert!(
+        std::error::Error::source(&bad_err).is_some(),
+        "InvalidFilter with syntax error must preserve Error::source()"
     );
     assert_eq!(log::max_level(), log::LevelFilter::Debug);
+
+    // Empty debug filter returns InvalidFilter with source() == None.
+    let empty_err = rt.set_debug_filter(Some("   ")).expect_err("empty filter");
+    assert!(matches!(empty_err, ApplyError::InvalidFilter { .. }));
+    assert!(std::error::Error::source(&empty_err).is_none());
 
     // Resetting debug filter restores the applied config (Error).
     rt.set_debug_filter(None).expect("clear debug filter");

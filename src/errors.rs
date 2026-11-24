@@ -1,5 +1,6 @@
-//! Typed error enums for `ouro-runtime` (CORE-010 error discipline).
+//! Typed error enums for `ouro-runtime` (CORE-010 error discipline; invariant I2).
 
+use std::fmt;
 use std::io;
 
 use thiserror::Error;
@@ -16,19 +17,12 @@ pub enum InitError {
         /// Dev-build capture trace.
         trace: Trace,
     },
-    /// Installing the global tracing subscriber failed.
-    #[error("failed to install tracing subscriber: {detail}")]
+    /// Installing the global tracing subscriber (and `log` compatibility bridge) failed.
+    #[error("failed to install tracing subscriber: {source}")]
     Subscriber {
-        /// Diagnostic detail.
-        detail: String,
-        /// Dev-build capture trace.
-        trace: Trace,
-    },
-    /// Installing the `log` compatibility bridge failed.
-    #[error("failed to install log bridge: {detail}")]
-    LogBridge {
-        /// Diagnostic detail.
-        detail: String,
+        /// Underlying subscriber initialisation error.
+        #[source]
+        source: tracing_subscriber::util::TryInitError,
         /// Dev-build capture trace.
         trace: Trace,
     },
@@ -38,9 +32,7 @@ impl InitError {
     #[must_use]
     pub(crate) fn trace(&self) -> Option<&Trace> {
         match self {
-            Self::AlreadyInitialised { trace }
-            | Self::Subscriber { trace, .. }
-            | Self::LogBridge { trace, .. } => Some(trace),
+            Self::AlreadyInitialised { trace } | Self::Subscriber { trace, .. } => Some(trace),
         }
     }
 }
@@ -190,35 +182,66 @@ impl RunError {
 }
 
 /// Errors returned by `Runtime::apply` and `Runtime::set_debug_filter`.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum ApplyError {
-    /// A filter directive string could not be parsed.
-    #[error("invalid log filter `{text}`: {detail}")]
+    /// A filter directive string could not be parsed (empty or syntax error).
     InvalidFilter {
         /// The rejected filter text.
         text: String,
-        /// Parser error detail.
-        detail: String,
+        /// Underlying parser error (`None` when the filter string was empty).
+        source: Option<tracing_subscriber::filter::ParseError>,
         /// Dev-build capture trace.
         trace: Trace,
     },
-    /// Reloading the subscriber filter handle failed.
-    #[error("failed to reload log filter: {detail}")]
+    /// Reloading the subscriber layer handle failed.
     Reload {
-        /// Reload handle error detail.
-        detail: String,
+        /// Underlying reload handle error.
+        source: tracing_subscriber::reload::Error,
         /// Dev-build capture trace.
         trace: Trace,
     },
     /// Operation is forbidden for this `AppKind` (for example `Debug1` on `SystemDaemon`).
-    #[error("operation unsupported for application kind `{kind}`")]
     UnsupportedForKind {
         /// Application kind label.
         kind: &'static str,
         /// Dev-build capture trace.
         trace: Trace,
     },
+}
+
+impl fmt::Display for ApplyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidFilter {
+                text,
+                source: Some(source),
+                ..
+            } => write!(f, "invalid log filter `{text}`: {source}"),
+            Self::InvalidFilter {
+                text, source: None, ..
+            } => write!(
+                f,
+                "invalid log filter `{text}`: filter string must not be empty"
+            ),
+            Self::Reload { source, .. } => write!(f, "failed to reload log subscriber: {source}"),
+            Self::UnsupportedForKind { kind, .. } => {
+                write!(f, "operation unsupported for application kind `{kind}`")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ApplyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidFilter { source, .. } => source
+                .as_ref()
+                .map(|e| e as &(dyn std::error::Error + 'static)),
+            Self::Reload { source, .. } => Some(source),
+            Self::UnsupportedForKind { .. } => None,
+        }
+    }
 }
 
 impl ApplyError {

@@ -348,10 +348,11 @@ pub struct ThreadBudget {
 }
 
 /// Internal warnings produced when deriving a [`ThreadBudget`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum BudgetWarning {
     MulticoreFeatureOff,
     AsyncWorkersFeatureOff,
+    ParallelismProbeFailed(io::Error),
 }
 
 /// Derive a [`ThreadBudget`] from configuration, compile-time feature state,
@@ -388,10 +389,13 @@ pub(crate) fn derive_thread_budget(
 
     let cpu_ceiling = if multicore_requested {
         if *rt.threads() == 0 {
-            available_parallelism
-                .ok()
-                .and_then(|n| NonZeroUsize::new(n.get().min(8)))
-                .unwrap_or(NonZeroUsize::MIN)
+            match available_parallelism {
+                Ok(n) => NonZeroUsize::new(n.get().min(8)).unwrap_or(NonZeroUsize::MIN),
+                Err(source) => {
+                    warnings.push(BudgetWarning::ParallelismProbeFailed(source));
+                    NonZeroUsize::MIN
+                }
+            }
         } else {
             NonZeroUsize::new(usize::from(*rt.threads())).unwrap_or(NonZeroUsize::MIN)
         }
@@ -427,13 +431,15 @@ mod tests {
         assert!(!budget_off.parallel);
         assert_eq!(budget_off.cpu_ceiling.get(), 1);
         assert_eq!(budget_off.async_workers.get(), 1);
-        assert_eq!(
-            warnings_off,
-            vec![
-                BudgetWarning::MulticoreFeatureOff,
-                BudgetWarning::AsyncWorkersFeatureOff,
-            ]
-        );
+        assert_eq!(warnings_off.len(), 2);
+        assert!(matches!(
+            warnings_off[0],
+            BudgetWarning::MulticoreFeatureOff
+        ));
+        assert!(matches!(
+            warnings_off[1],
+            BudgetWarning::AsyncWorkersFeatureOff
+        ));
 
         let (budget_capped, warnings_on) =
             derive_thread_budget(&rt, true, None, Ok(NonZeroUsize::new(32).unwrap()));
@@ -442,10 +448,16 @@ mod tests {
         assert_eq!(budget_capped.async_workers.get(), 4);
         assert!(warnings_on.is_empty());
 
-        let (budget_err, _) =
+        let (budget_err, warnings_err) =
             derive_thread_budget(&rt, true, None, Err(io::Error::other("probe failed")));
         assert!(!budget_err.parallel);
         assert_eq!(budget_err.cpu_ceiling.get(), 1);
+        assert!(
+            warnings_err
+                .iter()
+                .any(|w| matches!(w, BudgetWarning::ParallelismProbeFailed(_))),
+            "parallelism probe failure must produce a warning, got {warnings_err:?}"
+        );
 
         let rt_explicit = RuntimeConfig::default()
             .with_multicore(true)
