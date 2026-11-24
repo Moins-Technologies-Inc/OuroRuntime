@@ -16,16 +16,12 @@ pub struct Redacted<T>(pub T);
 
 impl<T> fmt::Debug for Redacted<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // RED stub: intentionally does not redact yet.
-        let _ = &self.0;
-        f.write_str("<unimplemented>")
+        f.write_str("<redacted>")
     }
 }
 
 impl<T> fmt::Display for Redacted<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // RED stub: intentionally does not redact yet.
-        let _ = &self.0;
-        f.write_str("<unimplemented>")
+        f.write_str("<redacted>")
     }
 }

@@ -6,7 +6,7 @@ use thiserror::Error;
 
 use crate::error::Trace;
 
-/// Errors returned by [`crate::init`] (and process bootstrap).
+/// Errors returned by `init` (and process bootstrap).
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum InitError {
