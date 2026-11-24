@@ -474,18 +474,53 @@ pub enum BudgetWarning {
 /// ```
 #[must_use]
 pub fn derive_thread_budget(
-    _rt: &RuntimeConfig,
-    _multicore_compiled: bool,
-    _env_multicore: Option<bool>,
-    _available_parallelism: Result<NonZeroUsize, io::Error>,
+    rt: &RuntimeConfig,
+    multicore_compiled: bool,
+    env_multicore: Option<bool>,
+    available_parallelism: Result<NonZeroUsize, io::Error>,
 ) -> (ThreadBudget, Vec<BudgetWarning>) {
-    // RED stub: ignores multicore_compiled / available_parallelism / warnings.
+    let mut warnings = Vec::new();
+    let multicore_requested = env_multicore.unwrap_or(*rt.multicore());
+
+    if !multicore_compiled {
+        if multicore_requested {
+            warnings.push(BudgetWarning::MulticoreFeatureOff);
+        }
+        if *rt.async_workers() > 1 {
+            warnings.push(BudgetWarning::AsyncWorkersFeatureOff);
+        }
+        return (
+            ThreadBudget {
+                parallel: false,
+                cpu_ceiling: NonZeroUsize::MIN,
+                async_workers: NonZeroUsize::MIN,
+            },
+            warnings,
+        );
+    }
+
+    let async_workers =
+        NonZeroUsize::new(usize::from(*rt.async_workers())).unwrap_or(NonZeroUsize::MIN);
+
+    let cpu_ceiling = if multicore_requested {
+        if *rt.threads() == 0 {
+            available_parallelism
+                .ok()
+                .and_then(|n| NonZeroUsize::new(n.get().min(8)))
+                .unwrap_or(NonZeroUsize::MIN)
+        } else {
+            NonZeroUsize::new(usize::from(*rt.threads())).unwrap_or(NonZeroUsize::MIN)
+        }
+    } else {
+        NonZeroUsize::MIN
+    };
+
     (
         ThreadBudget {
-            parallel: false,
-            cpu_ceiling: NonZeroUsize::MIN,
-            async_workers: NonZeroUsize::MIN,
+            parallel: cpu_ceiling.get() > 1,
+            cpu_ceiling,
+            async_workers,
         },
-        Vec::new(),
+        warnings,
     )
 }

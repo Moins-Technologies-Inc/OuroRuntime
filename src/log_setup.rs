@@ -1,6 +1,7 @@
 //! Tracing filter parsing, precedence resolution, `log` max-level calculation, and test capture.
 
 use std::fmt;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use tracing::field::{Field, Visit};
@@ -61,34 +62,50 @@ pub struct EnvOverrides {
 /// Parse a `Targets` directive string (for `OURO_LOG` or `set_debug_filter`).
 ///
 /// ```
-/// let parsed = ouro_runtime::log_setup::parse_targets("info,ouro_ipc=trace");
-/// assert!(parsed.is_ok() || parsed.is_err());
+/// let parsed = ouro_runtime::log_setup::parse_targets("info,ouro_ipc=trace")?;
+/// assert_eq!(
+///     ouro_runtime::log_setup::max_log_level(&parsed),
+///     log::LevelFilter::Trace,
+/// );
+/// # Ok::<(), String>(())
 /// ```
 pub fn parse_targets(text: &str) -> Result<Targets, String> {
-    // RED stub
-    let _ = text;
-    Err("unimplemented".to_owned())
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("filter string must not be empty".to_owned());
+    }
+    Targets::from_str(trimmed).map_err(|err| err.to_string())
 }
 
 /// Build `Targets` from a [`LogConfig`].
 ///
 /// ```
-/// let cfg = ouro_runtime::LogConfig::default();
-/// let _targets = ouro_runtime::log_setup::build_targets(&cfg);
+/// let cfg = ouro_runtime::LogConfig::default().with_level(ouro_runtime::Level::Warn);
+/// let targets = ouro_runtime::log_setup::build_targets(&cfg);
+/// assert_eq!(
+///     ouro_runtime::log_setup::max_log_level(&targets),
+///     log::LevelFilter::Warn,
+/// );
 /// ```
 #[must_use]
 pub fn build_targets(config: &LogConfig) -> Targets {
-    // RED stub
-    let _ = config;
-    Targets::new().with_default(LevelFilter::OFF)
+    let mut targets = Targets::new().with_default(config.level().to_tracing_filter());
+    for (target, level) in config.filters().iter() {
+        targets = targets.with_target(target, level.to_tracing_filter());
+    }
+    targets
 }
 
 /// Resolve the effective `Targets` following precedence:
 /// `Debug1` > `OURO_LOG` > `LogConfig` (which carries config files > compiled defaults).
 ///
 /// ```
-/// let cfg = ouro_runtime::LogConfig::default();
-/// let _targets = ouro_runtime::log_setup::effective_targets(None, None, &cfg);
+/// let cfg = ouro_runtime::LogConfig::default().with_level(ouro_runtime::Level::Error);
+/// let targets = ouro_runtime::log_setup::effective_targets(None, None, &cfg);
+/// assert_eq!(
+///     ouro_runtime::log_setup::max_log_level(&targets),
+///     log::LevelFilter::Error,
+/// );
 /// ```
 #[must_use]
 pub fn effective_targets(
@@ -96,23 +113,55 @@ pub fn effective_targets(
     env_override: Option<&Targets>,
     config: &LogConfig,
 ) -> Targets {
-    // RED stub
-    let _ = (debug_override, env_override, config);
-    Targets::new().with_default(LevelFilter::OFF)
+    if let Some(debug) = debug_override {
+        return debug.clone();
+    }
+    if let Some(env) = env_override {
+        return env.clone();
+    }
+    build_targets(config)
+}
+
+const fn tracing_to_log_level(level: LevelFilter) -> log::LevelFilter {
+    match level {
+        LevelFilter::OFF => log::LevelFilter::Off,
+        LevelFilter::ERROR => log::LevelFilter::Error,
+        LevelFilter::WARN => log::LevelFilter::Warn,
+        LevelFilter::INFO => log::LevelFilter::Info,
+        LevelFilter::DEBUG => log::LevelFilter::Debug,
+        LevelFilter::TRACE => log::LevelFilter::Trace,
+    }
 }
 
 /// Compute the most verbose `log::LevelFilter` enabled by `targets`.
 ///
 /// ```
 /// use tracing_subscriber::filter::{LevelFilter, Targets};
-/// let targets = Targets::new().with_default(LevelFilter::INFO);
-/// let _ = ouro_runtime::log_setup::max_log_level(&targets);
+/// let targets = Targets::new()
+///     .with_default(LevelFilter::WARN)
+///     .with_target("ouro_ipc", LevelFilter::TRACE);
+/// assert_eq!(ouro_runtime::log_setup::max_log_level(&targets), log::LevelFilter::Trace);
 /// ```
 #[must_use]
 pub fn max_log_level(targets: &Targets) -> log::LevelFilter {
-    // RED stub
-    let _ = targets;
-    log::LevelFilter::Off
+    let mut max = targets
+        .default_level()
+        .map_or(log::LevelFilter::Off, tracing_to_log_level);
+    for (_, level) in targets.iter() {
+        let mapped = tracing_to_log_level(level);
+        if mapped > max {
+            max = mapped;
+        }
+    }
+    max
+}
+
+fn parse_bool_env(raw: &str) -> Option<bool> {
+    match raw.trim() {
+        "1" | "true" | "TRUE" | "yes" => Some(true),
+        "0" | "false" | "FALSE" | "no" => Some(false),
+        _ => None,
+    }
 }
 
 /// Parse `OURO_LOG`, `OURO_LOG_SINKS`, and `OURO_MULTICORE` using `env_lookup`.
@@ -131,9 +180,45 @@ pub fn parse_env_overrides(
     kind: AppKind,
     env_lookup: impl Fn(&str) -> Option<String>,
 ) -> EnvOverrides {
-    // RED stub
-    let _ = (kind, env_lookup);
-    EnvOverrides::default()
+    const NAMES: [&str; 3] = ["OURO_LOG", "OURO_LOG_SINKS", "OURO_MULTICORE"];
+
+    let mut out = EnvOverrides::default();
+    if kind == AppKind::SystemDaemon {
+        for name in NAMES {
+            if env_lookup(name).is_some() {
+                out.ignored_for_system.push(name);
+            }
+        }
+        return out;
+    }
+
+    if let Some(raw_log) = env_lookup("OURO_LOG") {
+        match parse_targets(&raw_log) {
+            Ok(targets) => {
+                out.log_filter = Some(targets);
+                out.applied_names.push("OURO_LOG");
+            }
+            Err(_) => {
+                out.log_filter_invalid = Some(raw_log);
+            }
+        }
+    }
+
+    if let Some(raw_sinks) = env_lookup("OURO_LOG_SINKS")
+        && !raw_sinks.trim().is_empty()
+    {
+        out.log_sinks = Some(raw_sinks);
+        out.applied_names.push("OURO_LOG_SINKS");
+    }
+
+    if let Some(raw_mc) = env_lookup("OURO_MULTICORE")
+        && let Some(val) = parse_bool_env(&raw_mc)
+    {
+        out.multicore = Some(val);
+        out.applied_names.push("OURO_MULTICORE");
+    }
+
+    out
 }
 
 /// In-memory capture layer used by `AppKind::Test`.
@@ -143,7 +228,6 @@ pub(crate) struct TestCaptureLayer {
 }
 
 impl TestCaptureLayer {
-    #[allow(dead_code)]
     pub(crate) fn snapshot(&self) -> Vec<CapturedEvent> {
         self.events
             .lock()
@@ -151,7 +235,6 @@ impl TestCaptureLayer {
             .clone()
     }
 
-    #[allow(dead_code)]
     pub(crate) fn clear(&self) {
         self.events
             .lock()
