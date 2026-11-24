@@ -210,7 +210,7 @@ fn d1b_04_shutdown_is_truthful_from_every_caller() {
                             if let Some(rt) = rt_slot.take() {
                                 let t0 = Instant::now();
                                 let rep = rt.shutdown();
-                                drop(tx.send((rep, t0.elapsed())));
+                                let _sent = tx.send((rep, t0.elapsed()));
                             }
                         }
                     },

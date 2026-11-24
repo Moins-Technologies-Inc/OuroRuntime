@@ -15,7 +15,7 @@ use crate::config::{
     derive_thread_budget, diff_configs,
 };
 use crate::error::Trace;
-use crate::errors::{ApplyError, InitError, RunError};
+use crate::errors::{ApplyError, InitError};
 #[cfg(test)]
 use crate::log_setup::CapturedEvent;
 use crate::log_setup::{
@@ -78,14 +78,13 @@ pub struct Applied {
 }
 
 /// Outcome of [`Runtime::shutdown`].
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShutdownReport {
-    /// Whether runtime shutdown reached `runtime.shutdown_timeout_ms` with live work remaining.
+    /// Whether runtime shutdown had live work remaining at completion (including when called
+    /// from a runtime thread, where self-joining is skipped and teardown finishes asynchronously).
     pub timed_out: bool,
-    /// Number of jobs still live when shutdown completed.
+    /// Number of jobs still live when shutdown returned.
     pub live_jobs: usize,
-    /// Typed error when `shutdown` was called improperly (for example on an async worker, R10).
-    pub error: Option<RunError>,
 }
 
 type ReloadFn = Box<dyn Fn(Targets) -> Result<(), reload::Error> + Send + Sync>;
@@ -128,13 +127,14 @@ struct RuntimeInner {
     debug_filter: Option<Targets>,
     log_cfg: LogConfig,
     rt_cfg: RuntimeConfig,
-    reload_filter: ReloadFn,
-    reload_fmt: Option<FmtReloadFn>,
 }
 
 /// Live runtime handle returned by [`init`].
 pub struct Runtime {
     inner: Mutex<RuntimeInner>,
+    // Held outside `inner` (`L5`) so `reload` (`L7`) is never invoked under any crate lock (I9).
+    reload_filter: ReloadFn,
+    reload_fmt: Option<FmtReloadFn>,
     #[cfg_attr(
         not(test),
         expect(
@@ -408,9 +408,9 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
             debug_filter: None,
             log_cfg,
             rt_cfg,
-            reload_filter,
-            reload_fmt,
         }),
+        reload_filter,
+        reload_fmt,
         test_capture,
     })
 }
@@ -460,25 +460,35 @@ impl Runtime {
     /// # Ok::<(), ouro_runtime::ApplyError>(())
     /// ```
     pub fn apply(&self, log: &LogConfig, rt: &RuntimeConfig) -> Result<Applied, ApplyError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Invariant I9: `L5` (`self.inner`) is a pure leaf lock — read snapshot, drop `L5`,
+        // then call `reload` (`L7`), update `L4`, commit state, and emit tracing logs.
+        let (changed, restart_required, fmt_changed, targets, max_level, env_multicore) = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (changed, restart_required) = diff_configs(&guard.log_cfg, log, &guard.rt_cfg, rt);
+            let fmt_changed = guard.log_cfg.format() != log.format()
+                || guard.log_cfg.ansi() != log.ansi()
+                || guard.log_cfg.span_events() != log.span_events();
+            let targets =
+                effective_targets(guard.debug_filter.as_ref(), guard.env_filter.as_ref(), log);
+            let max_level = max_log_level(&targets);
+            (
+                changed,
+                restart_required,
+                fmt_changed,
+                targets,
+                max_level,
+                guard.env_multicore,
+            )
+        };
 
-        let (changed, restart_required) = diff_configs(&guard.log_cfg, log, &guard.rt_cfg, rt);
-        let fmt_changed = guard.log_cfg.format() != log.format()
-            || guard.log_cfg.ansi() != log.ansi()
-            || guard.log_cfg.span_events() != log.span_events();
-
-        let targets =
-            effective_targets(guard.debug_filter.as_ref(), guard.env_filter.as_ref(), log);
-        let max_level = max_log_level(&targets);
-
-        (guard.reload_filter)(targets).map_err(|source| ApplyError::Reload {
+        (self.reload_filter)(targets).map_err(|source| ApplyError::Reload {
             source,
             trace: Trace::capture(),
         })?;
-        if fmt_changed && let Some(reload_fmt) = &guard.reload_fmt {
+        if fmt_changed && let Some(reload_fmt) = &self.reload_fmt {
             reload_fmt(*log.format(), *log.ansi(), *log.span_events()).map_err(|source| {
                 ApplyError::Reload {
                     source,
@@ -491,7 +501,7 @@ impl Runtime {
         let (budget, warnings) = derive_thread_budget(
             rt,
             false,
-            guard.env_multicore,
+            env_multicore,
             std::thread::available_parallelism(),
         );
 
@@ -524,9 +534,14 @@ impl Runtime {
             .iter()
             .any(|s| matches!(s, Sink::Journald | Sink::File));
 
-        guard.log_cfg = log.clone();
-        guard.rt_cfg = rt.clone();
-        drop(guard);
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.log_cfg = log.clone();
+            guard.rt_cfg = rt.clone();
+        }
 
         for warn in warnings {
             emit_budget_warning(warn);
@@ -581,14 +596,17 @@ impl Runtime {
     /// # Ok::<(), ouro_runtime::ApplyError>(())
     /// ```
     pub fn set_debug_filter(&self, filter: Option<&str>) -> Result<(), ApplyError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kind = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.app.kind
+        };
 
-        if guard.app.kind == AppKind::SystemDaemon {
+        if kind == AppKind::SystemDaemon {
             return Err(ApplyError::UnsupportedForKind {
-                kind: guard.app.kind.as_str(),
+                kind: kind.as_str(),
                 trace: Trace::capture(),
             });
         }
@@ -597,7 +615,6 @@ impl Runtime {
             Some(text) => match parse_targets(text) {
                 Ok(t) => Some(t),
                 Err(err) => {
-                    drop(guard);
                     tracing::warn!(source = "debug", text = %text, error = %err, "malformed filter string");
                     return Err(ApplyError::InvalidFilter {
                         text: text.to_owned(),
@@ -609,15 +626,30 @@ impl Runtime {
             None => None,
         };
 
-        let targets = effective_targets(parsed.as_ref(), guard.env_filter.as_ref(), &guard.log_cfg);
-        let max_level = max_log_level(&targets);
+        let (targets, max_level) = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let targets =
+                effective_targets(parsed.as_ref(), guard.env_filter.as_ref(), &guard.log_cfg);
+            let max_level = max_log_level(&targets);
+            (targets, max_level)
+        };
 
-        (guard.reload_filter)(targets).map_err(|source| ApplyError::Reload {
+        // Invariant I9: `reload_filter` (`L7`) runs strictly outside `L5` (`self.inner`).
+        (self.reload_filter)(targets).map_err(|source| ApplyError::Reload {
             source,
             trace: Trace::capture(),
         })?;
         log::set_max_level(max_level);
-        guard.debug_filter = parsed;
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.debug_filter = parsed;
+        }
         Ok(())
     }
 

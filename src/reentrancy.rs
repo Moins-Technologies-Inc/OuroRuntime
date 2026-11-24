@@ -1,10 +1,10 @@
-//! Reentrancy rule R10 (`on_async_worker`, I7) and future poll wrapper with debug slow-poll watchdog.
+//! Reentrancy rule R10 (`on_async_worker`, I7), pool-thread tracking (I11), and
+//! zero-allocation inline future poll wrapper with debug slow-poll watchdog (D1-F3).
 
 use std::cell::Cell;
 use std::future::Future;
-use std::pin::Pin;
+#[cfg(debug_assertions)]
 use std::sync::atomic::Ordering;
-use std::task::{Context, Poll};
 #[cfg(debug_assertions)]
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,7 @@ use crate::error::Trace;
 
 thread_local! {
     static ASYNC_WORKER: Cell<bool> = const { Cell::new(false) };
+    static ON_POOL_THREAD: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether the current thread is an async worker (scheduler thread or inside an
@@ -23,6 +24,12 @@ thread_local! {
 #[must_use]
 pub fn on_async_worker() -> bool {
     ASYNC_WORKER.get()
+}
+
+/// Whether the current thread is executing inside an `ouro-runtime` blocking pool job
+/// or `Serial` batch handler (used by invariant I11 for truthful shutdown).
+pub(crate) fn on_pool_thread() -> bool {
+    ON_POOL_THREAD.get()
 }
 
 /// Shared R10 guard helper called at the very top of every blocking facade (invariant I7).
@@ -58,6 +65,33 @@ pub(crate) fn reject_if_async_worker(
     Some(trace)
 }
 
+/// Log a structured `ERROR` when `Runtime::shutdown` is invoked from a blocking pool or
+/// `Serial` handler thread (invariant I11).
+pub(crate) fn log_pool_thread_shutdown(loc: &std::panic::Location<'_>) {
+    let trace = Trace::capture();
+    let msg = "shutdown called from an executor pool thread";
+    #[cfg(any(debug_assertions, feature = "error-trace"))]
+    tracing::error!(
+        role = "runtime.shutdown",
+        location = %loc,
+        error = msg,
+        chain = msg,
+        trace = %trace,
+        "reentrant shutdown on pool thread"
+    );
+    #[cfg(not(any(debug_assertions, feature = "error-trace")))]
+    {
+        let _ = trace;
+        tracing::error!(
+            role = "runtime.shutdown",
+            location = %loc,
+            error = msg,
+            chain = msg,
+            "reentrant shutdown on pool thread"
+        );
+    }
+}
+
 /// RAII guard that sets the thread-local async-worker flag and restores the previous value on drop.
 pub(crate) struct AsyncWorkerGuard {
     prev: bool,
@@ -77,33 +111,44 @@ impl Drop for AsyncWorkerGuard {
     }
 }
 
-/// Future wrapper that enforces R10 (`on_async_worker() == true` during poll)
-/// and runs the debug-build slow-poll watchdog (`runtime.slow_poll_warn_ms`).
-pub(crate) struct PollGuardFuture<F> {
-    name: &'static str,
-    inner: Pin<Box<F>>,
+/// RAII guard for blocking pool and `Serial` jobs (invariants I7 and I11):
+/// clears `ASYNC_WORKER` to `false` and marks `ON_POOL_THREAD` as `true`, restoring both on drop.
+pub(crate) struct PoolThreadGuard {
+    prev_async: bool,
+    prev_pool: bool,
 }
 
-impl<F: Future> PollGuardFuture<F> {
-    pub(crate) fn new(name: &'static str, fut: F) -> Self {
+impl PoolThreadGuard {
+    pub(crate) fn enter() -> Self {
+        let prev_async = ASYNC_WORKER.get();
+        let prev_pool = ON_POOL_THREAD.get();
+        ASYNC_WORKER.set(false);
+        ON_POOL_THREAD.set(true);
         Self {
-            name,
-            inner: Box::pin(fut),
+            prev_async,
+            prev_pool,
         }
     }
 }
 
-impl<F: Future> Future for PollGuardFuture<F> {
-    type Output = F::Output;
+impl Drop for PoolThreadGuard {
+    fn drop(&mut self) {
+        ASYNC_WORKER.set(self.prev_async);
+        ON_POOL_THREAD.set(self.prev_pool);
+    }
+}
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
+/// Zero-allocation inline future wrapper (D1-F3) enforcing R10 (`on_async_worker() == true`
+/// on every poll) and running the debug-build slow-poll watchdog (`runtime.slow_poll_warn_ms`).
+pub(crate) async fn run_with_poll_guard<F: Future>(name: &'static str, fut: F) -> F::Output {
+    let mut fut = std::pin::pin!(fut);
+    std::future::poll_fn(|cx| {
         let _guard = AsyncWorkerGuard::enter(true);
 
         #[cfg(debug_assertions)]
         let start = Instant::now();
 
-        let poll = this.inner.as_mut().poll(cx);
+        let poll = fut.as_mut().poll(cx);
 
         #[cfg(debug_assertions)]
         {
@@ -112,17 +157,13 @@ impl<F: Future> Future for PollGuardFuture<F> {
             let elapsed = start.elapsed();
             if elapsed > Duration::from_millis(u64::from(threshold_ms)) {
                 let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-                tracing::warn!(
-                    job = this.name,
-                    elapsed_us,
-                    threshold_ms,
-                    "slow future poll"
-                );
+                tracing::warn!(job = name, elapsed_us, threshold_ms, "slow future poll");
             }
         }
         #[cfg(not(debug_assertions))]
-        let _ = (this.name, Ordering::Relaxed);
+        let _ = name;
 
         poll
-    }
+    })
+    .await
 }

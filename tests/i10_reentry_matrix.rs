@@ -208,7 +208,7 @@ fn i10_reentry_matrix_caller_kinds_times_phases() {
                         })
                         .is_ok()
                 );
-                drop(rt.shutdown());
+                let _report = rt.shutdown();
                 release.open();
                 assert!(matches!(
                     serial.try_send(ReentrantDropMsg {

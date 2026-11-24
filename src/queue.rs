@@ -129,25 +129,30 @@ impl<K: Eq + Hash + Clone, V> Producer<K, V> {
     /// assert_eq!(rx.try_recv(), Some(Item::Value("k", 2)));
     /// ```
     pub fn push(&self, key: K, value: V) -> Result<(), Gone<(K, V)>> {
-        let warn_dropped = {
+        // Invariant I9 (D1B-F2): collect displaced / overflow-cleared user values and drop
+        // strictly *after* releasing `L11` (`self.inner.state`).
+        let (warn_dropped, replaced_val, cleared_order, cleared_values) = {
             let mut state = self
                 .inner
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !state.receiver_alive {
+                drop(state);
                 return Err(Gone((key, value)));
             }
 
             let mut warn_dropped = None;
-            if let Some(slot) = state.values.get_mut(&key) {
-                *slot = value;
+            let mut cleared_order = VecDeque::new();
+            let mut cleared_values = HashMap::new();
+            let replaced_val = if let Some(slot) = state.values.get_mut(&key) {
+                Some(std::mem::replace(slot, value))
             } else {
                 if state.values.len() >= self.inner.capacity.get() {
                     let cleared = u64::try_from(state.values.len()).unwrap_or(u64::MAX);
                     state.dropped = state.dropped.saturating_add(cleared);
-                    state.order.clear();
-                    state.values.clear();
+                    cleared_order = std::mem::take(&mut state.order);
+                    cleared_values = std::mem::take(&mut state.values);
 
                     let now = Instant::now();
                     if state
@@ -159,10 +164,14 @@ impl<K: Eq + Hash + Clone, V> Producer<K, V> {
                     }
                 }
                 state.order.push_back(key.clone());
-                state.values.insert(key, value);
-            }
-            warn_dropped
+                state.values.insert(key, value)
+            };
+            (warn_dropped, replaced_val, cleared_order, cleared_values)
         };
+
+        drop(replaced_val);
+        drop(cleared_order);
+        drop(cleared_values);
 
         if let Some(dropped) = warn_dropped {
             tracing::warn!(dropped, "coalescing queue overflow");
@@ -181,14 +190,21 @@ pub struct Coalescing<K: Eq + Hash + Clone, V> {
 
 impl<K: Eq + Hash + Clone, V> Drop for Coalescing<K, V> {
     fn drop(&mut self) {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.receiver_alive = false;
-        state.order.clear();
-        state.values.clear();
+        // Invariant I9 (D1B-F2): swap queued keys/values out and drop AFTER releasing `L11`.
+        let (old_order, old_values) = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.receiver_alive = false;
+            (
+                std::mem::take(&mut state.order),
+                std::mem::take(&mut state.values),
+            )
+        };
+        drop(old_order);
+        drop(old_values);
     }
 }
 

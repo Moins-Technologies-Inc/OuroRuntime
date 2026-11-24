@@ -41,14 +41,20 @@ impl<R> JobSlot<R> {
     }
 
     fn set_result(&self, value: Result<R, JobError>) {
-        let mut guard = self
-            .result
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.is_none() {
-            *guard = Some(value);
-        }
-        drop(guard);
+        // Invariant I9: never drop a user `R` while holding `self.result`.
+        let discarded = {
+            let mut guard = self
+                .result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_none() {
+                *guard = Some(value);
+                None
+            } else {
+                Some(value)
+            }
+        };
+        drop(discarded);
         self.condvar.notify_all();
         self.notify.notify_waiters();
     }
@@ -67,7 +73,7 @@ pub(crate) struct JobCompletionGuard<R> {
     name: &'static str,
     kind: &'static str,
     explicitly_aborted: Arc<AtomicBool>,
-    _live: LiveTaskGuard,
+    live: Option<LiveTaskGuard>,
     completed: bool,
 }
 
@@ -84,13 +90,15 @@ impl<R> JobCompletionGuard<R> {
             name,
             kind,
             explicitly_aborted,
-            _live: LiveTaskGuard::new(tasks_live),
+            live: Some(LiveTaskGuard::new(tasks_live)),
             completed: false,
         }
     }
 
     pub(crate) fn complete(mut self, value: R) {
         self.completed = true;
+        // D1B-F5: decrement `tasks_live` BEFORE waking `Job::wait()` / `JobFuture` callers.
+        drop(self.live.take());
         self.slot.set_result(Ok(value));
     }
 }
@@ -116,6 +124,8 @@ impl<R> Drop for JobCompletionGuard<R> {
             } else {
                 Err(JobError::Cancelled)
             };
+            // D1B-F5: decrement `tasks_live` BEFORE waking waiters.
+            drop(self.live.take());
             self.slot.set_result(outcome);
         }
     }

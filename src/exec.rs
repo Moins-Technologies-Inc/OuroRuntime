@@ -1,10 +1,10 @@
-//! The single shared process executor [`Exec`] (CORE-010, D5; invariants I4, I5, I7).
+//! The single shared process executor [`Exec`] (CORE-010, D5; invariants I4, I5, I7, I9–I11).
 
 use std::future::Future;
 use std::io;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,8 @@ use crate::errors::{ExecError, JobError, RunError};
 use crate::init::{ShutdownReport, is_shutting_down, process_state};
 use crate::job::{Job, JobCompletionGuard, JobSlot};
 use crate::reentrancy::{
-    AsyncWorkerGuard, PollGuardFuture, on_async_worker, reject_if_async_worker,
+    AsyncWorkerGuard, PoolThreadGuard, log_pool_thread_shutdown, on_async_worker, on_pool_thread,
+    reject_if_async_worker, run_with_poll_guard,
 };
 use crate::serial::{Batch, Serial};
 use crate::sync_util::LiveTaskGuard;
@@ -38,11 +39,18 @@ struct DriverHandle {
 struct ExecInner {
     handle: tokio::runtime::Handle,
     tasks_live: Arc<AtomicUsize>,
-    threads: Mutex<Vec<ThreadInfo>>,
+    threads: Arc<Mutex<Vec<ThreadInfo>>>,
     driver: Mutex<Option<DriverHandle>>,
+    driver_exited: Arc<(Mutex<bool>, Condvar)>,
 }
 
-static EXEC_INSTANCE: Mutex<Option<Arc<ExecInner>>> = Mutex::new(None);
+enum ExecSlot {
+    Uninit,
+    Running(Arc<ExecInner>),
+    ShuttingDown(Option<Arc<ExecInner>>),
+}
+
+static EXEC_INSTANCE: Mutex<ExecSlot> = Mutex::new(ExecSlot::Uninit);
 static POOL_THREAD_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 /// Handle to the single shared process executor.
@@ -68,28 +76,32 @@ pub fn exec() -> Result<Exec, ExecError> {
     let state = process_state().ok_or_else(|| ExecError::NotInitialised {
         trace: Trace::capture(),
     })?;
-    if state.shutting_down.load(Ordering::Acquire) {
-        return Err(ExecError::ShuttingDown);
-    }
 
-    // Invariant I4: `EXEC_INSTANCE` serializes first lazy `exec()` against `shutdown_executor`.
+    // Invariants I4 & I9: `EXEC_INSTANCE` (`L1`) serializes first lazy `exec()` against
+    // `shutdown_executor` and is ALWAYS released before any `tracing::*!` call (D1B-F1).
     let mut slot = EXEC_INSTANCE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if state.shutting_down.load(Ordering::Acquire) {
         return Err(ExecError::ShuttingDown);
     }
-    if let Some(existing) = slot.as_ref() {
-        return Ok(Exec {
-            inner: Arc::clone(existing),
-        });
+    match &*slot {
+        ExecSlot::Running(existing) => {
+            return Ok(Exec {
+                inner: Arc::clone(existing),
+            });
+        }
+        ExecSlot::ShuttingDown(_) => {
+            return Err(ExecError::ShuttingDown);
+        }
+        ExecSlot::Uninit => {}
     }
 
     let start = Instant::now();
     let blocking_max = usize::try_from(state.blocking_max.load(Ordering::Relaxed)).unwrap_or(64);
     let keepalive_ms = u64::from(state.keepalive_ms.load(Ordering::Relaxed));
 
-    let rt = tokio::runtime::Builder::new_current_thread()
+    let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
         .max_blocking_threads(blocking_max.saturating_add(1))
@@ -109,19 +121,27 @@ pub fn exec() -> Result<Exec, ExecError> {
             tracing::debug!(thread = %name, "pool thread stopped");
         })
         .build()
-        .map_err(|source| {
+    {
+        Ok(rt) => rt,
+        Err(source) => {
+            drop(slot);
             let trace = Trace::capture();
-            tracing::error!(role = "exec.build", error = %source, "executor build failed");
-            ExecError::Build { source, trace }
-        })?;
+            log_exec_error("exec.build", &source, &trace, "executor build failed");
+            return Err(ExecError::Build { source, trace });
+        }
+    };
 
     let handle = rt.handle().clone();
     let tasks_live = Arc::new(AtomicUsize::new(0));
     let tasks_live_driver = Arc::clone(&tasks_live);
+    let threads = Arc::new(Mutex::new(Vec::with_capacity(1)));
+    let threads_driver = Arc::clone(&threads);
+    let driver_exited = Arc::new((Mutex::new(false), Condvar::new()));
+    let driver_exited_c = Arc::clone(&driver_exited);
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<ThreadId>(1);
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<Duration>();
 
-    let driver_join = std::thread::Builder::new()
+    let driver_join = match std::thread::Builder::new()
         .name("ouro-async".to_owned())
         .spawn(move || {
             let _worker_guard = AsyncWorkerGuard::enter(true);
@@ -129,45 +149,88 @@ pub fn exec() -> Result<Exec, ExecError> {
                 if ready_tx.send(std::thread::current().id()).is_err() {
                     return Duration::ZERO;
                 }
-                shutdown_rx.await.unwrap_or(Duration::ZERO)
+                match shutdown_rx.await {
+                    Ok(d) => d,
+                    Err(_) => {
+                        tracing::debug!(
+                            "shutdown channel dropped before signal; shutting down immediately"
+                        );
+                        Duration::ZERO
+                    }
+                }
             });
             rt.shutdown_timeout(shutdown_timeout);
-            // Invariant I4 (B-F6): any job still live after `shutdown_timeout` returned
-            // means shutdown timed out, including when `shutdown_timeout == Duration::ZERO`.
-            tasks_live_driver.load(Ordering::Acquire) > 0
-        })
-        .map_err(|source| {
+            // D1B-F5 / I11: clear registered thread list and notify waiters as driver exits.
+            threads_driver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            let timed_out = tasks_live_driver.load(Ordering::Acquire) > 0;
+            {
+                let mut done = driver_exited_c
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *done = true;
+            }
+            driver_exited_c.1.notify_all();
+            timed_out
+        }) {
+        Ok(join) => join,
+        Err(source) => {
+            drop(slot);
             let trace = Trace::capture();
-            tracing::error!(role = "ouro-async", error = %source, "executor thread spawn failed");
-            ExecError::Spawn {
+            log_exec_error(
+                "ouro-async",
+                &source,
+                &trace,
+                "executor thread spawn failed",
+            );
+            return Err(ExecError::Spawn {
                 role: "ouro-async",
                 source,
                 trace,
-            }
-        })?;
-
-    let driver_tid = ready_rx.recv().map_err(|err| {
-        let trace = Trace::capture();
-        tracing::error!(role = "ouro-async", error = %err, "ouro-async exited before ready");
-        ExecError::Build {
-            source: io::Error::other(err),
-            trace,
+            });
         }
-    })?;
+    };
+
+    let driver_tid = match ready_rx.recv() {
+        Ok(tid) => tid,
+        Err(err) => {
+            drop(slot);
+            let trace = Trace::capture();
+            log_exec_error("ouro-async", &err, &trace, "ouro-async exited before ready");
+            return Err(ExecError::Build {
+                source: io::Error::other(err),
+                trace,
+            });
+        }
+    };
+
+    // Populate `threads` (`L2`) before publishing `ExecInner` (not yet reachable by any other thread).
+    threads
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(ThreadInfo {
+            name: "ouro-async".to_owned(),
+            role: "async_driver",
+            thread_id: driver_tid,
+        });
 
     let inner = Arc::new(ExecInner {
         handle,
         tasks_live,
-        threads: Mutex::new(vec![ThreadInfo {
-            name: "ouro-async".to_owned(),
-            role: "async_driver",
-            thread_id: driver_tid,
-        }]),
+        threads,
         driver: Mutex::new(Some(DriverHandle {
             shutdown_tx,
             join: driver_join,
         })),
+        driver_exited,
     });
+
+    *slot = ExecSlot::Running(Arc::clone(&inner));
+    // Invariant I9 (D1B-F1): release `EXEC_INSTANCE` (`L1`) BEFORE emitting any tracing event.
+    drop(slot);
 
     let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
     tracing::info!(
@@ -179,15 +242,32 @@ pub fn exec() -> Result<Exec, ExecError> {
         "executor started"
     );
 
-    *slot = Some(Arc::clone(&inner));
     Ok(Exec { inner })
 }
 
-/// Atomically transition the process into shutdown and stop `ouro-async` (invariant I4).
+fn log_exec_error(
+    role: &'static str,
+    err: &dyn std::error::Error,
+    trace: &Trace,
+    msg: &'static str,
+) {
+    let chain = err.to_string();
+    #[cfg(any(debug_assertions, feature = "error-trace"))]
+    tracing::error!(role, error = %err, chain = %chain, trace = %trace, "{msg}");
+    #[cfg(not(any(debug_assertions, feature = "error-trace")))]
+    {
+        let _ = trace;
+        tracing::error!(role, error = %err, chain = %chain, "{msg}");
+    }
+}
+
+/// Atomically transition the process into shutdown and stop `ouro-async` (invariants I4, I9, I11).
 ///
-/// Serialized with [`exec()`] under `EXEC_INSTANCE` so a racing lazy `exec()` can never
-/// leak an `ouro-async` thread. When called from an async worker, signals `ouro-async`
-/// without self-joining (`EDEADLK`) and returns `RunError::Reentrant` in `ShutdownReport.error`.
+/// Serialized with [`exec()`] under `EXEC_INSTANCE` (`L1`) so a racing lazy `exec()` can never
+/// leak an `ouro-async` thread. When called from any runtime thread (async worker, active
+/// `block_on_local`, blocking pool job, or `Serial` handler), signals `ouro-async` without
+/// self-joining or self-waiting for `timeout`, counts the caller as live, and returns
+/// `ShutdownReport { timed_out: true, live_jobs }` while teardown completes once the caller exits.
 pub(crate) fn shutdown_executor(
     timeout: Duration,
     caller_loc: &std::panic::Location<'_>,
@@ -199,14 +279,23 @@ pub(crate) fn shutdown_executor(
         if let Some(state) = process_state() {
             state.shutting_down.store(true, Ordering::SeqCst);
         }
-        slot.take()
+        match std::mem::replace(&mut *slot, ExecSlot::ShuttingDown(None)) {
+            ExecSlot::Uninit => None,
+            ExecSlot::Running(inner) => {
+                *slot = ExecSlot::ShuttingDown(Some(Arc::clone(&inner)));
+                Some(inner)
+            }
+            ExecSlot::ShuttingDown(existing) => {
+                *slot = ExecSlot::ShuttingDown(existing.clone());
+                existing
+            }
+        }
     };
 
     let Some(inner) = exec_opt else {
         return ShutdownReport {
             timed_out: false,
             live_jobs: 0,
-            error: None,
         };
     };
 
@@ -216,16 +305,24 @@ pub(crate) fn shutdown_executor(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
 
-    if let Some(trace) = reject_if_async_worker("runtime.shutdown", caller_loc) {
+    // Invariant I11 (D1B-F4, D1B-F6, D1-F1): called from ANY runtime thread (async worker,
+    // `block_on_local`, blocking pool job, or `Serial` handler) — never self-join and never
+    // self-wait for `timeout`; signal driver and report truthful `timed_out: true, live_jobs >= 1`.
+    let from_async = reject_if_async_worker("runtime.shutdown", caller_loc).is_some();
+    let from_pool = !from_async && on_pool_thread();
+    if from_pool {
+        log_pool_thread_shutdown(caller_loc);
+    }
+    if from_async || from_pool {
         if let Some(driver) = driver_opt
             && driver.shutdown_tx.send(timeout).is_err()
         {
             tracing::debug!("ouro-async already stopped before reentrant shutdown signal");
         }
+        let live_jobs = inner.tasks_live.load(Ordering::Acquire).max(1);
         return ShutdownReport {
-            timed_out: false,
-            live_jobs: inner.tasks_live.load(Ordering::Acquire),
-            error: Some(RunError::Reentrant { trace }),
+            timed_out: true,
+            live_jobs,
         };
     }
 
@@ -241,10 +338,40 @@ pub(crate) fn shutdown_executor(
                     thread = "ouro-async",
                     "async driver thread panicked during shutdown"
                 );
+                // Ensure any concurrent internal waiters unblock even if `ouro-async` panicked.
+                {
+                    let mut done = inner
+                        .driver_exited
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *done = true;
+                }
+                inner.driver_exited.1.notify_all();
                 true
             }
         };
+    } else {
+        // D1B-F5: another internal caller already took `driver`; wait until `ouro-async` exits.
+        let mut done = inner
+            .driver_exited
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*done {
+            done = inner
+                .driver_exited
+                .1
+                .wait(done)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
     }
+
+    inner
+        .threads
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
 
     let live_jobs = inner.tasks_live.load(Ordering::Acquire);
     timed_out = timed_out || live_jobs > 0;
@@ -255,7 +382,6 @@ pub(crate) fn shutdown_executor(
     ShutdownReport {
         timed_out,
         live_jobs,
-        error: None,
     }
 }
 
@@ -289,7 +415,7 @@ impl Exec {
             Arc::clone(&self.inner.tasks_live),
         );
         let join = self.inner.handle.spawn(async move {
-            let output = PollGuardFuture::new(name, fut).await;
+            let output = run_with_poll_guard(name, fut).await;
             guard.complete(output);
         });
         Job::new(
@@ -330,7 +456,7 @@ impl Exec {
             Arc::clone(&self.inner.tasks_live),
         );
         let join = self.inner.handle.spawn_blocking(move || {
-            let _worker_clear = AsyncWorkerGuard::enter(false);
+            let _pool_guard = PoolThreadGuard::enter();
             let output = f();
             guard.complete(output);
         });
@@ -413,12 +539,13 @@ impl Exec {
         // Invariant I5 (B-F3): construct `LiveTaskGuard` BEFORE spawning and move it into the future.
         let live = LiveTaskGuard::new(Arc::clone(&self.inner.tasks_live));
 
-        let wrapped = PollGuardFuture::new("exec.run", async move {
-            let _live = live;
+        let wrapped = run_with_poll_guard("exec.run", async move {
             let outcome = match tokio::time::timeout(deadline, fut).await {
                 Ok(val) => Ok(val),
                 Err(_) => Err(RunError::Timeout),
             };
+            // D1B-F5: decrement `tasks_live` BEFORE waking `rx.recv()`.
+            drop(live);
             if tx.send(outcome).is_err() {
                 tracing::trace!("exec.run caller dropped before reply");
             }
@@ -443,10 +570,14 @@ impl Exec {
     /// Drive a (possibly `!Send`) future to completion on the calling thread
     /// inside the runtime context (`OuroExecutor::block_on` handle API).
     ///
+    /// Active calls are counted as live work by [`crate::Runtime::shutdown`] (invariant I11).
+    ///
     /// # Panics
     ///
-    /// Panics if called from an async worker thread (ruling R10) or after
-    /// [`crate::Runtime::shutdown`] has begun.
+    /// Panics with a documented Ouro message if called from an async worker thread (ruling R10)
+    /// or after [`crate::Runtime::shutdown`] has begun. Calling [`crate::Runtime::shutdown`]
+    /// concurrently from another thread while `fut` awaits Tokio timer or I/O drivers may
+    /// cause Tokio to panic because the runtime driver is tearing down.
     ///
     /// ```no_run
     /// # let exec = ouro_runtime::exec().unwrap();
@@ -465,9 +596,11 @@ impl Exec {
         if is_shutting_down() {
             panic_block_on_local("called after shutdown", std::panic::Location::caller());
         }
+        // Invariant I11 (D1B-F4): count active `block_on_local` as live work during shutdown.
+        let _live = LiveTaskGuard::new(Arc::clone(&self.inner.tasks_live));
         self.inner
             .handle
-            .block_on(PollGuardFuture::new("block_on_local", fut))
+            .block_on(run_with_poll_guard("block_on_local", fut))
     }
 
     /// Enter the runtime context on the calling thread without setting the async-worker flag.
@@ -536,125 +669,30 @@ impl Exec {
     reason = "invariant: iced Executor::block_on cannot return Result; called only outside async workers while runtime is live"
 )]
 fn panic_block_on_local(reason: &'static str, loc: &std::panic::Location<'_>) -> ! {
+    let trace = Trace::capture();
+    #[cfg(any(debug_assertions, feature = "error-trace"))]
     tracing::error!(
         role = "exec.block_on_local",
         location = %loc,
         error = reason,
         chain = reason,
+        trace = %trace,
         "invalid block_on_local call"
     );
+    #[cfg(not(any(debug_assertions, feature = "error-trace")))]
+    {
+        let _ = trace;
+        tracing::error!(
+            role = "exec.block_on_local",
+            location = %loc,
+            error = reason,
+            chain = reason,
+            "invalid block_on_local call"
+        );
+    }
     panic!("ouro_runtime::Exec::block_on_local {reason} at {loc}");
 }
 
 #[cfg(test)]
-mod tests {
-    use std::num::NonZeroUsize;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Condvar, Mutex};
-    use std::time::Duration;
-
-    use super::{Exec, ExecInner};
-    use crate::reentrancy::{AsyncWorkerGuard, on_async_worker};
-
-    /// White-box test killing reviewer mutants R04 and R15 (I7):
-    /// poison the single blocking pool thread's TLS flag to `true`, then prove both
-    /// `Exec::blocking` and `Exec::serial` explicitly clear `on_async_worker()` to `false`.
-    #[test]
-    fn blocking_and_serial_clear_dirty_r10_flag_on_reused_pool_thread() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .max_blocking_threads(1)
-            .thread_keep_alive(Duration::from_secs(30))
-            .build()
-            .expect("build isolated test runtime");
-
-        let ex = Exec {
-            inner: Arc::new(ExecInner {
-                handle: rt.handle().clone(),
-                tasks_live: Arc::new(AtomicUsize::new(0)),
-                threads: Mutex::new(Vec::new()),
-                driver: Mutex::new(None),
-            }),
-        };
-
-        // Poison the single pool thread's R10 TLS flag directly on the tokio blocking pool
-        // (bypassing `Exec::blocking`'s own guard) and leak the guard.
-        let tid1 = rt
-            .block_on(rt.handle().spawn_blocking(|| {
-                std::mem::forget(AsyncWorkerGuard::enter(true));
-                assert!(on_async_worker());
-                std::thread::current().id()
-            }))
-            .expect("poison blocking pool thread");
-
-        // Subsequent Exec::blocking on the same reused pool thread must clear the flag (R04).
-        let (tid2, flag_in_blocking) = ex
-            .blocking("check_blocking_clear", || {
-                (std::thread::current().id(), on_async_worker())
-            })
-            .wait()
-            .expect("check blocking job");
-        assert_eq!(tid1, tid2, "1-thread blocking pool must reuse the thread");
-        assert!(
-            !flag_in_blocking,
-            "Exec::blocking must clear dirty R10 flag on reused pool thread"
-        );
-
-        // Poison again directly on the tokio blocking pool, then verify Exec::serial clears it (R15).
-        let tid3 = rt
-            .block_on(rt.handle().spawn_blocking(|| {
-                std::mem::forget(AsyncWorkerGuard::enter(true));
-                assert!(on_async_worker());
-                std::thread::current().id()
-            }))
-            .expect("poison pool thread for serial");
-        assert_eq!(tid1, tid3);
-
-        let done = Arc::new((
-            Mutex::new(None::<(std::thread::ThreadId, bool)>),
-            Condvar::new(),
-        ));
-        let done_c = Arc::clone(&done);
-        let serial = ex.serial(
-            "check_serial_clear",
-            NonZeroUsize::new(2).unwrap(),
-            (),
-            move |_, batch| {
-                for _ in batch.drain() {
-                    let mut g = done_c.0.lock().unwrap();
-                    *g = Some((std::thread::current().id(), on_async_worker()));
-                    done_c.1.notify_all();
-                }
-            },
-        );
-        serial.try_send(()).expect("send to serial");
-
-        let mut g = done.0.lock().unwrap();
-        while g.is_none() {
-            let (next, res) = done.1.wait_timeout(g, Duration::from_secs(2)).unwrap();
-            g = next;
-            assert!(!res.timed_out(), "serial batch did not run");
-        }
-        let (tid4, flag_in_serial) = g.unwrap();
-        assert_eq!(
-            tid1, tid4,
-            "serial must reuse the same 1-thread pool thread"
-        );
-        assert!(
-            !flag_in_serial,
-            "Exec::serial must clear dirty R10 flag on reused pool thread"
-        );
-
-        // Ensure blocking pool thread's flag is clean before shutting down the local runtime.
-        let clean = Arc::new(AtomicBool::new(false));
-        let clean_c = Arc::clone(&clean);
-        ex.blocking("restore_clean", move || {
-            let _ = AsyncWorkerGuard::enter(false);
-            clean_c.store(!on_async_worker(), Ordering::SeqCst);
-        })
-        .wait()
-        .expect("restore");
-        assert!(clean.load(Ordering::SeqCst));
-        rt.shutdown_timeout(Duration::from_secs(1));
-    }
-}
+#[path = "exec_tests.rs"]
+mod tests;

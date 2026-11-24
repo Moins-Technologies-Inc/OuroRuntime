@@ -1,5 +1,30 @@
-//! Shared internal concurrency primitives enforcing invariants I5 (RAII live-task counter)
-//! and I6 (overflow-safe condvar timeout waits).
+//! Shared internal concurrency primitives enforcing invariants I5 (RAII live-task counter),
+//! I6 (overflow-safe condvar timeout waits), and I9 (crate-wide leaf-lock discipline).
+//!
+//! # Crate-Wide Lock Order & Discipline (Invariant I9)
+//!
+//! Every internal lock in `ouro-runtime` is a **leaf lock**:
+//! - **Zero lock nesting:** no internal lock is ever acquired while another internal lock is held.
+//! - **Zero foreign code under locks:** while any internal lock is held, the crate never invokes
+//!   `tracing::*!`, `log::*!`, user closures or handlers, `Drop` of any user value (`M`, `K`, `V`,
+//!   `S`, `R`, handlers, or wakers), panic hooks, `thread::JoinHandle::join`, or any public entry
+//!   point (`exec()`, `Runtime::*`, `Serial::*`, `Coalescing::*`).
+//! - **Drop-outside-lock by construction:** replacing or clearing collections of user values
+//!   always moves them out via `std::mem::take` / `std::mem::replace` / `Option::take`, drops the
+//!   `MutexGuard`, and only then drops the extracted values.
+//!
+//! Complete inventory of internal locks:
+//! - `L1` `exec::EXEC_INSTANCE` (`Mutex<ExecSlot>`) — leaf; released before `tracing::*!` and `join()`.
+//! - `L2` `exec::ExecInner::threads` (`Mutex<Vec<ThreadInfo>>`) — leaf; clones or clears plain metadata.
+//! - `L3` `exec::ExecInner::driver` (`Mutex<Option<DriverHandle>>`) — leaf; `Option::take` only.
+//! - `L3b` `exec::ExecInner::driver_exited` (`Mutex<bool>` + `Condvar`) — leaf; waits for `ouro-async` exit.
+//! - `L4` `init::ProcessState::budget` (`Mutex<ThreadBudget>`) — leaf; `Copy` struct only.
+//! - `L5` `init::Runtime::inner` (`Mutex<RuntimeInner>`) — leaf; released before `reload::Handle` (`L7`), `L4`, and `tracing::*!`.
+//! - `L6` `log_setup::TestCaptureLayer::events` (`Mutex<Vec<CapturedEvent>>`) — leaf; plain strings, swapped out on clear.
+//! - `L8` `job::JobSlot<R>::result` (`Mutex<Option<Result<R, JobError>>>` + `Condvar`) — leaf; duplicate value dropped after release.
+//! - `L9` `serial::SerialInner<M>::queue` (`Mutex<QueueState<M>>`) — leaf; `items` swapped out via `std::mem::take` and dropped after release.
+//! - `L10` `serial::SerialInner<M>::runner` (`Mutex<Option<Box<dyn BatchRunner<M>>>>`) — leaf; `take`/`replace` via helpers, dropped after release.
+//! - `L11` `queue::Inner<K, V>::state` (`Mutex<QueueState<K, V>>` + `Condvar`) — leaf; replaced/cleared `K`/`V` moved out and dropped after release.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, MutexGuard, PoisonError};

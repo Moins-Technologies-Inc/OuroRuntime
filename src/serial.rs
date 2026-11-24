@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::init::{is_shutting_down, process_state};
-use crate::reentrancy::AsyncWorkerGuard;
+use crate::reentrancy::PoolThreadGuard;
 use crate::sync_util::LiveTaskGuard;
 
 /// Error returned by [`Serial::try_send`].
@@ -146,6 +146,27 @@ struct SerialHandle<M> {
     inner: Arc<SerialInner<M>>,
 }
 
+/// Shared I9 helper: take and drop the runner strictly *outside* `L10` (`runner` lock).
+fn clear_runner<M>(runner_lock: &Mutex<Option<Box<dyn BatchRunner<M>>>>) {
+    let dropped = runner_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    drop(dropped);
+}
+
+/// Shared I9 helper: restore the runner under `L10` and drop any displaced value *outside* `L10`.
+fn put_runner<M>(
+    runner_lock: &Mutex<Option<Box<dyn BatchRunner<M>>>>,
+    runner: Box<dyn BatchRunner<M>>,
+) {
+    let displaced = runner_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .replace(runner);
+    drop(displaced);
+}
+
 impl<M> Drop for SerialHandle<M> {
     fn drop(&mut self) {
         let should_drop_runner = {
@@ -158,11 +179,7 @@ impl<M> Drop for SerialHandle<M> {
             !q.scheduled
         };
         if should_drop_runner {
-            *self
-                .inner
-                .runner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            clear_runner(&self.inner.runner);
         }
     }
 }
@@ -254,7 +271,10 @@ impl<M: Send> Serial<M> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if q.gone || is_shutting_down() {
                 q.gone = true;
-                q.items.clear();
+                // Invariant I9 (D1B-F2): swap queued user messages out and drop AFTER releasing `L9`.
+                let cleared = std::mem::take(&mut q.items);
+                drop(q);
+                drop(cleared);
                 return Err(SendError::Gone(msg));
             }
             if q.items.len() >= inner.capacity.get() {
@@ -336,7 +356,7 @@ fn schedule_batch<M: Send + 'static>(inner: Arc<SerialInner<M>>) {
 }
 
 fn run_serial_loop<M: Send + 'static>(inner: Arc<SerialInner<M>>) {
-    let _worker_clear = AsyncWorkerGuard::enter(false);
+    let _pool_guard = PoolThreadGuard::enter();
 
     loop {
         let mut batch_items = {
@@ -349,10 +369,7 @@ fn run_serial_loop<M: Send + 'static>(inner: Arc<SerialInner<M>>) {
                 let drop_runner = q.closed;
                 drop(q);
                 if drop_runner {
-                    *inner
-                        .runner
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    clear_runner(&inner.runner);
                 }
                 return;
             }
@@ -391,10 +408,7 @@ fn run_serial_loop<M: Send + 'static>(inner: Arc<SerialInner<M>>) {
                     "serial batch processed"
                 );
 
-                *inner
-                    .runner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(runner);
+                put_runner(&inner.runner, runner);
 
                 let (keep_going, drop_runner) = {
                     let mut q = inner
@@ -415,10 +429,7 @@ fn run_serial_loop<M: Send + 'static>(inner: Arc<SerialInner<M>>) {
                 };
 
                 if drop_runner {
-                    *inner
-                        .runner
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    clear_runner(&inner.runner);
                 }
                 if !keep_going {
                     return;
@@ -434,21 +445,22 @@ fn run_serial_loop<M: Send + 'static>(inner: Arc<SerialInner<M>>) {
                 let max_restarts =
                     process_state().map_or(1, |s| s.serial_restarts.load(Ordering::Relaxed));
 
-                let can_restart = {
+                let (can_restart, cleared) = {
                     let mut q = inner
                         .queue
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if q.restarts_used < max_restarts {
                         q.restarts_used = q.restarts_used.saturating_add(1);
-                        true
+                        (true, VecDeque::new())
                     } else {
                         q.gone = true;
                         q.scheduled = false;
-                        q.items.clear();
-                        false
+                        // Invariant I9 (D1B-F2): swap queued messages out and drop AFTER releasing `L9`.
+                        (false, std::mem::take(&mut q.items))
                     }
                 };
+                drop(cleared);
 
                 if !can_restart {
                     drop(runner);
@@ -456,10 +468,7 @@ fn run_serial_loop<M: Send + 'static>(inner: Arc<SerialInner<M>>) {
                 }
 
                 // Restore runner and undrained leftovers before deciding whether to continue (I3, B-F1).
-                *inner
-                    .runner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(runner);
+                put_runner(&inner.runner, runner);
 
                 let (keep_going, drop_runner) = {
                     let mut q = inner
@@ -476,10 +485,7 @@ fn run_serial_loop<M: Send + 'static>(inner: Arc<SerialInner<M>>) {
                 };
 
                 if drop_runner {
-                    *inner
-                        .runner
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    clear_runner(&inner.runner);
                 }
                 if !keep_going {
                     return;
