@@ -1,4 +1,5 @@
-//! Process-level test for panic-hook reentrancy guard (kills R22; B-F11).
+//! Process-level test confirming a panic inside a tracing panic layer aborts cleanly
+//! without recursing into tracing (B-F11, adv_06).
 
 use std::process::Command;
 

@@ -577,15 +577,15 @@ mod tests {
             }),
         };
 
-        // Poison the single pool thread's R10 TLS flag to `true` and leak the guard.
-        let tid1 = ex
-            .blocking("poison_for_blocking", || {
+        // Poison the single pool thread's R10 TLS flag directly on the tokio blocking pool
+        // (bypassing `Exec::blocking`'s own guard) and leak the guard.
+        let tid1 = rt
+            .block_on(rt.handle().spawn_blocking(|| {
                 std::mem::forget(AsyncWorkerGuard::enter(true));
                 assert!(on_async_worker());
                 std::thread::current().id()
-            })
-            .wait()
-            .expect("poison blocking job");
+            }))
+            .expect("poison blocking pool thread");
 
         // Subsequent Exec::blocking on the same reused pool thread must clear the flag (R04).
         let (tid2, flag_in_blocking) = ex
@@ -600,15 +600,14 @@ mod tests {
             "Exec::blocking must clear dirty R10 flag on reused pool thread"
         );
 
-        // Poison again, then verify Exec::serial clears the flag on the same reused pool thread (R15).
-        let tid3 = ex
-            .blocking("poison_for_serial", || {
+        // Poison again directly on the tokio blocking pool, then verify Exec::serial clears it (R15).
+        let tid3 = rt
+            .block_on(rt.handle().spawn_blocking(|| {
                 std::mem::forget(AsyncWorkerGuard::enter(true));
                 assert!(on_async_worker());
                 std::thread::current().id()
-            })
-            .wait()
-            .expect("poison for serial");
+            }))
+            .expect("poison pool thread for serial");
         assert_eq!(tid1, tid3);
 
         let done = Arc::new((
