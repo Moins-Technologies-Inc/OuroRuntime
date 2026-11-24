@@ -17,12 +17,13 @@ default = []
 error-trace = []
 
 [dependencies]
+log = { version = "0.4.29", default-features = false, features = ["std"] }
+ouro-config = { git = "ssh://git@github.com/Moins-Technologies-Inc/OuroConfig.git", rev = "3a1a9ef96f2dff2902958548bb930949da64ee7b", default-features = false, features = ["store", "fs"] }
+serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
 thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-error = { version = "0.2.1", default-features = false, features = ["traced-error"] }
-
-[dev-dependencies]
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "fmt", "registry"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "fmt", "registry", "ansi", "smallvec", "tracing-log"] }
 
 [lints.rust]
 unsafe_code = "forbid"

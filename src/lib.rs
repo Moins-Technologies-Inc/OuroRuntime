@@ -4,11 +4,20 @@
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
+pub mod config;
 pub mod error;
 mod errors;
+mod init;
+pub mod log_setup;
 mod redact;
 
+pub use config::{
+    AnsiMode, BudgetWarning, FileSink, Format, Level, LogConfig, Rotation, RuntimeConfig, Sink,
+    Sinks, SpanEvents, TargetMap, ThreadBudget, derive_thread_budget,
+};
 pub use errors::{ApplyError, ExecError, InitError, JobError, RecvError, RunError};
+pub use init::{AppInfo, AppKind, Applied, Runtime, ShutdownReport, init};
+pub use log_setup::CapturedEvent;
 pub use redact::Redacted;
 
 /// Record a performance span under target `"ouro_perf"` at `DEBUG` level.

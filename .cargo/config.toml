@@ -6,3 +6,7 @@ rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 # 7 days ago unless they are already in Cargo.lock (Cargo >= 1.100).
 [registry]
 global-min-publish-age = "7 days"
+
+# Use the git CLI so private SSH git dependencies honour the host's OpenSSH config.
+[net]
+git-fetch-with-cli = true
