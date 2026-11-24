@@ -13,7 +13,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::config::{BudgetWarning, LogConfig, RuntimeConfig, ThreadBudget, derive_thread_budget};
 use crate::error::Trace;
-use crate::errors::{ApplyError, InitError};
+use crate::errors::{ApplyError, InitError, RunError};
 use crate::log_setup::{
     CapturedEvent, TestCaptureLayer, effective_targets, max_log_level, parse_env_overrides,
     parse_targets,
@@ -78,39 +78,41 @@ pub struct Applied {
 }
 
 /// Outcome of [`Runtime::shutdown`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct ShutdownReport {
-    /// Whether runtime shutdown reached `runtime.shutdown_timeout_ms`.
+    /// Whether runtime shutdown reached `runtime.shutdown_timeout_ms` with live work remaining.
     pub timed_out: bool,
-    /// Approximate number of jobs still live when shutdown completed.
+    /// Number of jobs still live when shutdown completed.
     pub live_jobs: usize,
+    /// Typed error when `shutdown` was called improperly (for example on an async worker, R10).
+    pub error: Option<RunError>,
 }
 
 type ReloadFn = Box<dyn Fn(Targets) -> Result<(), String> + Send + Sync>;
-#[allow(dead_code)]
-pub(crate) type ShutdownHook = Box<dyn FnOnce(Duration) -> ShutdownReport + Send>;
 
 pub(crate) struct ProcessState {
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "read by slice 3 relaunch and gpu_faults")]
     pub(crate) app: AppInfo,
     pub(crate) shutting_down: AtomicBool,
-    #[allow(dead_code)]
     pub(crate) blocking_max: AtomicU32,
-    #[allow(dead_code)]
     pub(crate) keepalive_ms: AtomicU32,
     pub(crate) shutdown_timeout_ms: AtomicU32,
     pub(crate) serial_restarts: AtomicU8,
     pub(crate) slow_poll_warn_ms: AtomicU32,
     pub(crate) budget: Mutex<ThreadBudget>,
-    pub(crate) shutdown_hook: Mutex<Option<ShutdownHook>>,
 }
 
 static PROCESS_STATE: OnceLock<ProcessState> = OnceLock::new();
 static INITIALISED: AtomicBool = AtomicBool::new(false);
 
-#[allow(dead_code)]
 pub(crate) fn process_state() -> Option<&'static ProcessState> {
     PROCESS_STATE.get()
+}
+
+pub(crate) fn is_shutting_down() -> bool {
+    PROCESS_STATE
+        .get()
+        .is_some_and(|s| s.shutting_down.load(Ordering::Acquire))
 }
 
 struct RuntimeInner {
@@ -325,7 +327,6 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
         serial_restarts: AtomicU8::new(*rt_cfg.serial_restarts()),
         slow_poll_warn_ms: AtomicU32::new(*rt_cfg.slow_poll_warn_ms()),
         budget: Mutex::new(budget),
-        shutdown_hook: Mutex::new(None),
     };
     if PROCESS_STATE.set(state).is_err() {
         tracing::debug!("process state already populated");
@@ -644,23 +645,11 @@ impl Runtime {
     /// assert!(!report.timed_out);
     /// ```
     #[must_use]
+    #[track_caller]
     pub fn shutdown(self) -> ShutdownReport {
-        if let Some(state) = PROCESS_STATE.get() {
-            state.shutting_down.store(true, Ordering::SeqCst);
-            let timeout =
-                Duration::from_millis(u64::from(state.shutdown_timeout_ms.load(Ordering::Relaxed)));
-            let hook = state
-                .shutdown_hook
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            if let Some(hook) = hook {
-                return hook(timeout);
-            }
-        }
-        ShutdownReport {
-            timed_out: false,
-            live_jobs: 0,
-        }
+        let timeout = PROCESS_STATE.get().map_or(Duration::from_secs(1), |state| {
+            Duration::from_millis(u64::from(state.shutdown_timeout_ms.load(Ordering::Relaxed)))
+        });
+        crate::exec::shutdown_executor(timeout, std::panic::Location::caller())
     }
 }

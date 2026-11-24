@@ -1,22 +1,23 @@
-//! Bounded FIFO [`Serial`] queue with coalesced [`Batch`] delivery and bounded panic restarts (CORE-010, F26).
+//! Bounded FIFO [`Serial`] queue with coalesced [`Batch`] delivery and bounded panic restarts (CORE-010, F26, I3, I5).
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::init::process_state;
+use crate::init::{is_shutting_down, process_state};
 use crate::reentrancy::AsyncWorkerGuard;
+use crate::sync_util::LiveTaskGuard;
 
 /// Error returned by [`Serial::try_send`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum SendError<M> {
     /// The queue currently holds at least `capacity` waiting messages.
     Full(M),
-    /// The queue has stopped permanently (after exhausting `runtime.serial_restarts`).
+    /// The queue has stopped permanently (after exhausting `runtime.serial_restarts` or on shutdown).
     Gone(M),
 }
 
@@ -34,7 +35,7 @@ impl<M: fmt::Debug> std::error::Error for SendError<M> {}
 /// Messages of one batch lent to the `on_batch` handler of [`Serial`].
 ///
 /// Messages not taken by [`Batch::drain`] stay queued, in order, at the front of
-/// the next batch (nothing is dropped; F26).
+/// the next batch (nothing is dropped; F26, I3).
 pub struct Batch<'q, M> {
     items: &'q mut VecDeque<M>,
 }
@@ -135,6 +136,8 @@ struct SerialInner<M> {
     name: &'static str,
     capacity: NonZeroUsize,
     handle: tokio::runtime::Handle,
+    tasks_live: Arc<AtomicUsize>,
+    schedule: fn(Arc<Self>),
     queue: Mutex<QueueState<M>>,
     runner: Mutex<Option<Box<dyn BatchRunner<M>>>>,
 }
@@ -179,94 +182,14 @@ impl<M> Clone for Serial<M> {
 
 const FULL_WARN_INTERVAL: Duration = Duration::from_secs(60);
 
-impl<M: Send + 'static> Serial<M> {
-    pub(crate) fn spawn_new<S>(
-        handle: tokio::runtime::Handle,
-        name: &'static str,
-        capacity: NonZeroUsize,
-        state: S,
-        on_batch: impl FnMut(&mut S, &mut Batch<'_, M>) + Send + 'static,
-    ) -> Self
-    where
-        S: Send + 'static,
-    {
-        let runner: Box<dyn BatchRunner<M>> = Box::new(ClosureRunner { state, on_batch });
-        let inner = Arc::new(SerialInner {
-            name,
-            capacity,
-            handle,
-            queue: Mutex::new(QueueState {
-                items: VecDeque::new(),
-                scheduled: false,
-                gone: false,
-                closed: false,
-                restarts_used: 0,
-                last_full_warn: None,
-            }),
-            runner: Mutex::new(Some(runner)),
-        });
-        Self {
-            handle: Arc::new(SerialHandle { inner }),
-        }
+/// Shared I3 helper: restore undrained leftovers to the front of `queue` in exact FIFO order.
+fn requeue_leftovers<M>(queue: &mut VecDeque<M>, leftovers: &mut VecDeque<M>) {
+    while let Some(item) = leftovers.pop_back() {
+        queue.push_front(item);
     }
+}
 
-    /// Enqueue `msg` without blocking.
-    ///
-    /// Returns [`SendError::Full`] when `capacity` messages are already waiting,
-    /// or [`SendError::Gone`] once the queue has stopped.
-    ///
-    /// ```no_run
-    /// # use std::num::NonZeroUsize;
-    /// # let exec = ouro_runtime::exec().unwrap();
-    /// let serial = exec.serial("demo", NonZeroUsize::new(4).unwrap(), (), |_, batch| {
-    ///     for _ in batch.drain() {}
-    /// });
-    /// serial.try_send(1_u32).unwrap();
-    /// ```
-    pub fn try_send(&self, msg: M) -> Result<(), SendError<M>> {
-        let inner = &self.handle.inner;
-        let (need_schedule, should_warn_full) = {
-            let mut q = inner
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if q.gone {
-                return Err(SendError::Gone(msg));
-            }
-            if q.items.len() >= inner.capacity.get() {
-                let now = Instant::now();
-                let warn = q
-                    .last_full_warn
-                    .is_none_or(|prev| now.duration_since(prev) >= FULL_WARN_INTERVAL);
-                if warn {
-                    q.last_full_warn = Some(now);
-                }
-                drop(q);
-                if warn {
-                    tracing::warn!(
-                        queue = inner.name,
-                        capacity = inner.capacity.get(),
-                        "serial queue full"
-                    );
-                }
-                return Err(SendError::Full(msg));
-            }
-            q.items.push_back(msg);
-            let schedule = if q.scheduled {
-                false
-            } else {
-                q.scheduled = true;
-                true
-            };
-            (schedule, false)
-        };
-        let _ = should_warn_full;
-        if need_schedule {
-            schedule_batch(Arc::clone(inner));
-        }
-        Ok(())
-    }
-
+impl<M> Serial<M> {
     /// Number of messages currently waiting in the queue.
     ///
     /// ```no_run
@@ -306,9 +229,110 @@ impl<M: Send + 'static> Serial<M> {
     }
 }
 
+impl<M: Send> Serial<M> {
+    /// Enqueue `msg` without blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::Full`] when `capacity` messages are already waiting,
+    /// or [`SendError::Gone`] once the queue has stopped or runtime shutdown has begun.
+    ///
+    /// ```no_run
+    /// # use std::num::NonZeroUsize;
+    /// # let exec = ouro_runtime::exec().unwrap();
+    /// let serial = exec.serial("demo", NonZeroUsize::new(4).unwrap(), (), |_, batch| {
+    ///     for _ in batch.drain() {}
+    /// });
+    /// serial.try_send(1_u32).unwrap();
+    /// ```
+    pub fn try_send(&self, msg: M) -> Result<(), SendError<M>> {
+        let inner = &self.handle.inner;
+        let need_schedule = {
+            let mut q = inner
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if q.gone || is_shutting_down() {
+                q.gone = true;
+                q.items.clear();
+                return Err(SendError::Gone(msg));
+            }
+            if q.items.len() >= inner.capacity.get() {
+                let now = Instant::now();
+                let warn = q
+                    .last_full_warn
+                    .is_none_or(|prev| now.duration_since(prev) >= FULL_WARN_INTERVAL);
+                if warn {
+                    q.last_full_warn = Some(now);
+                }
+                drop(q);
+                if warn {
+                    tracing::warn!(
+                        queue = inner.name,
+                        capacity = inner.capacity.get(),
+                        "serial queue full"
+                    );
+                }
+                return Err(SendError::Full(msg));
+            }
+            q.items.push_back(msg);
+            if q.scheduled {
+                false
+            } else {
+                q.scheduled = true;
+                true
+            }
+        };
+        if need_schedule {
+            (inner.schedule)(Arc::clone(inner));
+        }
+        Ok(())
+    }
+}
+
+impl<M: Send + 'static> Serial<M> {
+    pub(crate) fn spawn_new<S>(
+        handle: tokio::runtime::Handle,
+        tasks_live: Arc<AtomicUsize>,
+        name: &'static str,
+        capacity: NonZeroUsize,
+        state: S,
+        on_batch: impl FnMut(&mut S, &mut Batch<'_, M>) + Send + 'static,
+    ) -> Self
+    where
+        S: Send + 'static,
+    {
+        let runner: Box<dyn BatchRunner<M>> = Box::new(ClosureRunner { state, on_batch });
+        let inner = Arc::new(SerialInner {
+            name,
+            capacity,
+            handle,
+            tasks_live,
+            schedule: schedule_batch::<M>,
+            queue: Mutex::new(QueueState {
+                items: VecDeque::new(),
+                scheduled: false,
+                gone: false,
+                closed: false,
+                restarts_used: 0,
+                last_full_warn: None,
+            }),
+            runner: Mutex::new(Some(runner)),
+        });
+        Self {
+            handle: Arc::new(SerialHandle { inner }),
+        }
+    }
+}
+
 fn schedule_batch<M: Send + 'static>(inner: Arc<SerialInner<M>>) {
     let handle = inner.handle.clone();
-    drop(handle.spawn_blocking(move || run_serial_loop(inner)));
+    // Invariant I5 (B-F4): track every scheduled Serial batch in `tasks_live` before submission.
+    let live = LiveTaskGuard::new(Arc::clone(&inner.tasks_live));
+    drop(handle.spawn_blocking(move || {
+        let _live = live;
+        run_serial_loop(inner);
+    }));
 }
 
 fn run_serial_loop<M: Send + 'static>(inner: Arc<SerialInner<M>>) {
@@ -367,8 +391,6 @@ fn run_serial_loop<M: Send + 'static>(inner: Arc<SerialInner<M>>) {
                     "serial batch processed"
                 );
 
-                // Put runner back BEFORE releasing `scheduled` so drop-of-last-handle
-                // always observes the runner if it sees `scheduled == false`.
                 *inner
                     .runner
                     .lock()
@@ -380,9 +402,7 @@ fn run_serial_loop<M: Send + 'static>(inner: Arc<SerialInner<M>>) {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let new_arrived = !q.items.is_empty();
-                    while let Some(leftover) = batch_items.pop_back() {
-                        q.items.push_front(leftover);
-                    }
+                    requeue_leftovers(&mut q.items, &mut batch_items);
                     let should_continue = !q.items.is_empty()
                         && (drained > 0 || new_arrived)
                         && !(q.closed && drained == 0);
@@ -435,7 +455,7 @@ fn run_serial_loop<M: Send + 'static>(inner: Arc<SerialInner<M>>) {
                     return;
                 }
 
-                // Restore runner before checking whether more items await.
+                // Restore runner and undrained leftovers before deciding whether to continue (I3, B-F1).
                 *inner
                     .runner
                     .lock()
@@ -446,6 +466,7 @@ fn run_serial_loop<M: Send + 'static>(inner: Arc<SerialInner<M>>) {
                         .queue
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    requeue_leftovers(&mut q.items, &mut batch_items);
                     if !q.items.is_empty() {
                         (true, false)
                     } else {

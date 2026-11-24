@@ -2,10 +2,10 @@
 
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::Notify;
 use tokio::sync::futures::OwnedNotified;
@@ -13,7 +13,9 @@ use tokio::task::AbortHandle;
 
 use crate::error::Trace;
 use crate::errors::JobError;
-use crate::reentrancy::on_async_worker;
+use crate::init::is_shutting_down;
+use crate::reentrancy::reject_if_async_worker;
+use crate::sync_util::{LiveTaskGuard, WaitOutcome, wait_condvar_opt};
 
 pub(crate) struct JobSlot<R> {
     result: Mutex<Option<Result<R, JobError>>>,
@@ -25,6 +27,14 @@ impl<R> JobSlot<R> {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             result: Mutex::new(None),
+            condvar: Condvar::new(),
+            notify: Arc::new(Notify::new()),
+        })
+    }
+
+    pub(crate) fn with_result(value: Result<R, JobError>) -> Arc<Self> {
+        Arc::new(Self {
+            result: Mutex::new(Some(value)),
             condvar: Condvar::new(),
             notify: Arc::new(Notify::new()),
         })
@@ -51,12 +61,13 @@ impl<R> JobSlot<R> {
     }
 }
 
-/// Unwind-safe completion guard living inside each spawned task or blocking job.
+/// Unwind-safe completion guard living inside each spawned task or blocking job (I4, I5).
 pub(crate) struct JobCompletionGuard<R> {
     slot: Arc<JobSlot<R>>,
     name: &'static str,
     kind: &'static str,
-    tasks_live: Arc<AtomicUsize>,
+    explicitly_aborted: Arc<AtomicBool>,
+    _live: LiveTaskGuard,
     completed: bool,
 }
 
@@ -65,14 +76,15 @@ impl<R> JobCompletionGuard<R> {
         slot: Arc<JobSlot<R>>,
         name: &'static str,
         kind: &'static str,
+        explicitly_aborted: Arc<AtomicBool>,
         tasks_live: Arc<AtomicUsize>,
     ) -> Self {
-        tasks_live.fetch_add(1, Ordering::AcqRel);
         Self {
             slot,
             name,
             kind,
-            tasks_live,
+            explicitly_aborted,
+            _live: LiveTaskGuard::new(tasks_live),
             completed: false,
         }
     }
@@ -80,7 +92,6 @@ impl<R> JobCompletionGuard<R> {
     pub(crate) fn complete(mut self, value: R) {
         self.completed = true;
         self.slot.set_result(Ok(value));
-        self.tasks_live.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -98,11 +109,14 @@ impl<R> Drop for JobCompletionGuard<R> {
                     name: self.name,
                     trace: Trace::capture(),
                 })
+            } else if self.explicitly_aborted.load(Ordering::Acquire) {
+                Err(JobError::Cancelled)
+            } else if is_shutting_down() {
+                Err(JobError::ShuttingDown)
             } else {
                 Err(JobError::Cancelled)
             };
             self.slot.set_result(outcome);
-            self.tasks_live.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -111,8 +125,10 @@ impl<R> Drop for JobCompletionGuard<R> {
 #[must_use = "jobs must be awaited, waited on, or explicitly detached"]
 pub struct Job<R> {
     slot: Arc<JobSlot<R>>,
-    abort_handle: AbortHandle,
+    abort_handle: Option<AbortHandle>,
+    explicitly_aborted: Arc<AtomicBool>,
     handle: tokio::runtime::Handle,
+    tasks_live: Arc<AtomicUsize>,
 }
 
 /// Future returned by `IntoFuture` for [`Job`].
@@ -155,18 +171,40 @@ impl<R> Job<R> {
     pub(crate) fn new(
         slot: Arc<JobSlot<R>>,
         abort_handle: AbortHandle,
+        explicitly_aborted: Arc<AtomicBool>,
         handle: tokio::runtime::Handle,
+        tasks_live: Arc<AtomicUsize>,
     ) -> Self {
         Self {
             slot,
-            abort_handle,
+            abort_handle: Some(abort_handle),
+            explicitly_aborted,
             handle,
+            tasks_live,
+        }
+    }
+
+    pub(crate) fn completed(
+        value: Result<R, JobError>,
+        handle: tokio::runtime::Handle,
+        tasks_live: Arc<AtomicUsize>,
+    ) -> Self {
+        Self {
+            slot: JobSlot::with_result(value),
+            abort_handle: None,
+            explicitly_aborted: Arc::new(AtomicBool::new(false)),
+            handle,
+            tasks_live,
         }
     }
 
     /// Block the calling thread until this job completes.
     ///
-    /// Returns [`JobError::Reentrant`] on an async worker thread (ruling R10).
+    /// # Errors
+    ///
+    /// Returns [`JobError::Reentrant`] on an async worker thread (ruling R10),
+    /// [`JobError::Panicked`] if the job panicked, [`JobError::Cancelled`] if aborted,
+    /// or [`JobError::ShuttingDown`] if the runtime is shutting down.
     ///
     /// ```no_run
     /// # let exec = ouro_runtime::exec().unwrap();
@@ -176,37 +214,28 @@ impl<R> Job<R> {
     /// ```
     #[track_caller]
     pub fn wait(self) -> Result<R, JobError> {
-        if on_async_worker() {
-            let loc = std::panic::Location::caller();
-            let trace = Trace::capture();
-            tracing::error!(
-                role = "job.wait",
-                location = %loc,
-                "reentrant blocking wait on async worker"
-            );
+        if let Some(trace) = reject_if_async_worker("job.wait", std::panic::Location::caller()) {
             return Err(JobError::Reentrant { trace });
         }
 
-        let mut guard = self
+        let guard = self
             .slot
             .result
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            if let Some(res) = guard.take() {
-                return res;
-            }
-            guard = self
-                .slot
-                .condvar
-                .wait(guard)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match wait_condvar_opt(&self.slot.condvar, guard, None, |slot| slot.is_some()) {
+            WaitOutcome::Ready(mut g) => g.take().unwrap_or(Err(JobError::Cancelled)),
+            WaitOutcome::TimedOut(_) => Err(JobError::Timeout),
         }
     }
 
     /// Block the calling thread until this job completes or `timeout` elapses.
     ///
-    /// Returns [`JobError::Reentrant`] on an async worker thread (ruling R10).
+    /// # Errors
+    ///
+    /// Returns [`JobError::Reentrant`] on an async worker thread (ruling R10),
+    /// [`JobError::Timeout`] if `timeout` elapses first, [`JobError::Panicked`],
+    /// [`JobError::Cancelled`], or [`JobError::ShuttingDown`].
     ///
     /// ```no_run
     /// # use std::time::Duration;
@@ -217,43 +246,22 @@ impl<R> Job<R> {
     /// ```
     #[track_caller]
     pub fn wait_timeout(self, timeout: Duration) -> Result<R, JobError> {
-        if on_async_worker() {
-            let loc = std::panic::Location::caller();
-            let trace = Trace::capture();
-            tracing::error!(
-                role = "job.wait_timeout",
-                location = %loc,
-                "reentrant blocking wait_timeout on async worker"
-            );
+        if let Some(trace) =
+            reject_if_async_worker("job.wait_timeout", std::panic::Location::caller())
+        {
             return Err(JobError::Reentrant { trace });
         }
 
-        let deadline = Instant::now() + timeout;
-        let mut guard = self
+        let guard = self
             .slot
             .result
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            if let Some(res) = guard.take() {
-                return res;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(JobError::Timeout);
-            }
-            let (next_guard, wait_res) = self
-                .slot
-                .condvar
-                .wait_timeout(guard, remaining)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard = next_guard;
-            if let Some(res) = guard.take() {
-                return res;
-            }
-            if wait_res.timed_out() {
-                return Err(JobError::Timeout);
-            }
+        match wait_condvar_opt(&self.slot.condvar, guard, Some(timeout), |slot| {
+            slot.is_some()
+        }) {
+            WaitOutcome::Ready(mut g) => g.take().unwrap_or(Err(JobError::Cancelled)),
+            WaitOutcome::TimedOut(_) => Err(JobError::Timeout),
         }
     }
 
@@ -265,7 +273,10 @@ impl<R> Job<R> {
     /// job.abort();
     /// ```
     pub fn abort(&self) {
-        self.abort_handle.abort();
+        self.explicitly_aborted.store(true, Ordering::Release);
+        if let Some(abort_handle) = &self.abort_handle {
+            abort_handle.abort();
+        }
     }
 }
 
@@ -290,7 +301,9 @@ impl<T: Send + 'static, E: std::error::Error + Send + 'static> Job<Result<T, E>>
     /// ```
     pub fn detach_report(self) {
         let handle = self.handle.clone();
+        let live = LiveTaskGuard::new(Arc::clone(&self.tasks_live));
         drop(handle.spawn(async move {
+            let _live = live;
             if let Ok(Err(err)) = self.await {
                 crate::error::report(&err);
             }

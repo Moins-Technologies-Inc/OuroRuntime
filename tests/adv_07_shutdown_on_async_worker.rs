@@ -1,7 +1,8 @@
 //! Regression reproducer for B-F8 (I4): calling `Runtime::shutdown` from an async worker
-//! must not deadlock or panic with `EDEADLK` (`os error 35`).
+//! must not deadlock or panic with `EDEADLK` (`os error 35`), and must return a typed
+//! `RunError::Reentrant` in `ShutdownReport.error`.
 
-use ouro_runtime::{AppInfo, AppKind, exec, init};
+use ouro_runtime::{AppInfo, AppKind, RunError, exec, init};
 
 #[test]
 fn adv_07_shutdown_from_async_worker_does_not_deadlock_or_panic() {
@@ -17,5 +18,8 @@ fn adv_07_shutdown_from_async_worker_does_not_deadlock_or_panic() {
     let report = job
         .wait()
         .expect("Runtime::shutdown on ouro-async must not panic with EDEADLK");
-    let _ = report;
+    assert!(
+        matches!(report.error, Some(RunError::Reentrant { .. })),
+        "expected typed RunError::Reentrant in ShutdownReport.error, got {report:?}"
+    );
 }

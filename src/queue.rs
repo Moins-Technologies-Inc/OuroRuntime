@@ -14,9 +14,9 @@ use futures_core::Stream;
 use tokio::sync::Notify;
 use tokio::sync::futures::OwnedNotified;
 
-use crate::error::Trace;
 use crate::errors::RecvError;
-use crate::reentrancy::on_async_worker;
+use crate::reentrancy::reject_if_async_worker;
+use crate::sync_util::{WaitOutcome, wait_condvar_opt};
 
 /// Error returned by [`Producer::push`] when the [`Coalescing`] receiver has been dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -314,40 +314,39 @@ impl<K: Eq + Hash + Clone, V> Coalescing<K, V> {
     /// ```
     #[track_caller]
     pub fn recv(&self) -> Result<Item<K, V>, RecvError> {
-        if on_async_worker() {
-            let loc = std::panic::Location::caller();
-            let trace = Trace::capture();
-            tracing::error!(
-                role = "queue.recv",
-                location = %loc,
-                "reentrant blocking recv on async worker"
-            );
+        if let Some(trace) = reject_if_async_worker("queue.recv", std::panic::Location::caller()) {
             return Err(RecvError::Reentrant { trace });
         }
 
-        let mut state = self
+        let state = self
             .inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            if let Some(item) = Inner::pop_locked(&mut state) {
-                return Ok(item);
+        let mut out = None;
+        match wait_condvar_opt(&self.inner.condvar, state, None, |s| {
+            if let Some(item) = Inner::pop_locked(s) {
+                out = Some(Ok(item));
+                true
+            } else if s.producers == 0 {
+                out = Some(Err(RecvError::Closed));
+                true
+            } else {
+                false
             }
-            if state.producers == 0 {
-                return Err(RecvError::Closed);
-            }
-            state = self
-                .inner
-                .condvar
-                .wait(state)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }) {
+            WaitOutcome::Ready(_) => out.unwrap_or(Err(RecvError::Closed)),
+            WaitOutcome::TimedOut(_) => Err(RecvError::Timeout),
         }
     }
 
     /// Block until an item arrives, `timeout` elapses, or every [`Producer`] is dropped.
     ///
-    /// Returns [`RecvError::Reentrant`] when called on an async worker (ruling R10).
+    /// # Errors
+    ///
+    /// Returns [`RecvError::Reentrant`] when called on an async worker (ruling R10),
+    /// [`RecvError::Closed`] when all producers are dropped and the queue is empty, or
+    /// [`RecvError::Timeout`] when `timeout` elapses first.
     ///
     /// ```
     /// use std::num::NonZeroUsize;
@@ -359,49 +358,31 @@ impl<K: Eq + Hash + Clone, V> Coalescing<K, V> {
     /// ```
     #[track_caller]
     pub fn recv_timeout(&self, timeout: Duration) -> Result<Item<K, V>, RecvError> {
-        if on_async_worker() {
-            let loc = std::panic::Location::caller();
-            let trace = Trace::capture();
-            tracing::error!(
-                role = "queue.recv_timeout",
-                location = %loc,
-                "reentrant blocking recv_timeout on async worker"
-            );
+        if let Some(trace) =
+            reject_if_async_worker("queue.recv_timeout", std::panic::Location::caller())
+        {
             return Err(RecvError::Reentrant { trace });
         }
 
-        let deadline = Instant::now() + timeout;
-        let mut state = self
+        let state = self
             .inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            if let Some(item) = Inner::pop_locked(&mut state) {
-                return Ok(item);
+        let mut out = None;
+        match wait_condvar_opt(&self.inner.condvar, state, Some(timeout), |s| {
+            if let Some(item) = Inner::pop_locked(s) {
+                out = Some(Ok(item));
+                true
+            } else if s.producers == 0 {
+                out = Some(Err(RecvError::Closed));
+                true
+            } else {
+                false
             }
-            if state.producers == 0 {
-                return Err(RecvError::Closed);
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(RecvError::Timeout);
-            }
-            let (next_state, wait_res) = self
-                .inner
-                .condvar
-                .wait_timeout(state, remaining)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state = next_state;
-            if let Some(item) = Inner::pop_locked(&mut state) {
-                return Ok(item);
-            }
-            if state.producers == 0 {
-                return Err(RecvError::Closed);
-            }
-            if wait_res.timed_out() {
-                return Err(RecvError::Timeout);
-            }
+        }) {
+            WaitOutcome::Ready(_) => out.unwrap_or(Err(RecvError::Closed)),
+            WaitOutcome::TimedOut(_) => Err(RecvError::Timeout),
         }
     }
 

@@ -1,4 +1,4 @@
-//! Reentrancy rule R10 (`on_async_worker`) and future poll wrapper with debug slow-poll watchdog.
+//! Reentrancy rule R10 (`on_async_worker`, I7) and future poll wrapper with debug slow-poll watchdog.
 
 use std::cell::Cell;
 use std::future::Future;
@@ -7,6 +7,8 @@ use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 #[cfg(debug_assertions)]
 use std::time::{Duration, Instant};
+
+use crate::error::Trace;
 
 thread_local! {
     static ASYNC_WORKER: Cell<bool> = const { Cell::new(false) };
@@ -21,6 +23,39 @@ thread_local! {
 #[must_use]
 pub fn on_async_worker() -> bool {
     ASYNC_WORKER.get()
+}
+
+/// Shared R10 guard helper called at the very top of every blocking facade (invariant I7).
+///
+/// Returns `Some(Trace)` and logs an `ERROR` event with `role`, `location`, `error`, `chain`,
+/// and (in dev builds) `trace` when invoked on an async worker thread.
+pub(crate) fn reject_if_async_worker(
+    role: &'static str,
+    loc: &std::panic::Location<'_>,
+) -> Option<Trace> {
+    if !on_async_worker() {
+        return None;
+    }
+    let trace = Trace::capture();
+    let msg = "blocking operation attempted on an async worker thread";
+    #[cfg(any(debug_assertions, feature = "error-trace"))]
+    tracing::error!(
+        role,
+        location = %loc,
+        error = msg,
+        chain = msg,
+        trace = %trace,
+        "reentrant wait on async worker"
+    );
+    #[cfg(not(any(debug_assertions, feature = "error-trace")))]
+    tracing::error!(
+        role,
+        location = %loc,
+        error = msg,
+        chain = msg,
+        "reentrant wait on async worker"
+    );
+    Some(trace)
 }
 
 /// RAII guard that sets the thread-local async-worker flag and restores the previous value on drop.

@@ -15,6 +15,7 @@ pub mod queue;
 mod redact;
 mod reentrancy;
 mod serial;
+mod sync_util;
 
 pub use config::{
     AnsiMode, BudgetWarning, FileSink, Format, Level, LogConfig, Rotation, RuntimeConfig, Sink,
