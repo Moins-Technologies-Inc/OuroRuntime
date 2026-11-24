@@ -239,6 +239,65 @@ fn d1b_03_surviving_mutants_and_d1_f5_gaps() {
                 assert!(matches!(post_b.wait(), Err(JobError::ShuttingDown)));
                 assert!(!blk_ran.load(Ordering::SeqCst));
             }
+            "drain_window_rejects_run_async_spawn_and_blocking" => {
+                // Kills R06, D22, D23: while `rt.shutdown()` is inside its `shutdown_timeout_ms`
+                // drain window (so `ouro-async` is still alive polling tasks!), `Exec::run`,
+                // `Exec::async_spawn`, and `Exec::blocking` MUST reject immediately with
+                // `ShuttingDown` and never execute the future or closure.
+                let rt = init(AppInfo {
+                    name: "drain_win",
+                    version: "0.1.0",
+                    kind: AppKind::Test,
+                })
+                .expect("init");
+                let cfg: RuntimeConfig =
+                    toml_edit::de::from_str("shutdown_timeout_ms = 250\n").expect("cfg");
+                rt.apply(&LogConfig::default(), &cfg).expect("apply");
+                let ex = exec().expect("exec");
+
+                let in_shutdown = Gate::new();
+                let release_holder = Gate::new();
+                let (ins, rel) = (Arc::clone(&in_shutdown), Arc::clone(&release_holder));
+                let holder = ex.blocking("drain_holder", move || {
+                    ins.open();
+                    let _ = rel.wait(Duration::from_secs(5));
+                });
+                assert!(in_shutdown.wait(Duration::from_secs(2)));
+
+                // Trigger shutdown on a background thread; `shutting_down` becomes true
+                // immediately while `ouro-async` stays alive up to 250ms waiting on `holder`.
+                let sd_thread = std::thread::spawn(move || rt.shutdown());
+                // Wait until `exec()` observes `ShuttingDown` (proving `shutting_down == true`
+                // while `ouro-async` is still in its 250ms drain window).
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while ouro_runtime::exec().is_ok() && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+
+                // R06: Exec::run during active drain window must return Err(ShuttingDown).
+                let run_res = ex.run(async { 1_u32 }, Duration::from_secs(1));
+                assert!(
+                    matches!(run_res, Err(RunError::ShuttingDown)),
+                    "Exec::run during shutdown drain window must return ShuttingDown, got {run_res:?}"
+                );
+                // D22: Exec::async_spawn during active drain window must return Err(ShuttingDown).
+                let a_res = ex.async_spawn("drain_a", async { 2_u32 }).wait();
+                assert!(
+                    matches!(a_res, Err(JobError::ShuttingDown)),
+                    "Exec::async_spawn during shutdown drain window must return ShuttingDown, got {a_res:?}"
+                );
+                // D23: Exec::blocking during active drain window must return Err(ShuttingDown).
+                let b_res = ex.blocking("drain_b", || 3_u32).wait();
+                assert!(
+                    matches!(b_res, Err(JobError::ShuttingDown)),
+                    "Exec::blocking during shutdown drain window must return ShuttingDown, got {b_res:?}"
+                );
+
+                release_holder.open();
+                let rep = sd_thread.join().expect("shutdown join");
+                assert!(!rep.timed_out);
+                holder.wait().expect("holder wait");
+            }
             "init_subscriber_failure_rolls_back" => {
                 // Pre-install a global subscriber so `init()` hits `InitError::Subscriber`
                 // and must roll back `INITIALISED` to `false` (second call must NOT be AlreadyInitialised).
@@ -282,6 +341,7 @@ fn d1b_03_surviving_mutants_and_d1_f5_gaps() {
         "d14_d15_zero_timeout_and_completed_wait_timeout_r10",
         "d17_exec_run_r10_before_shutdown",
         "d21_d22_d23_inflight_and_post_shutdown_jobs_and_threads_clear",
+        "drain_window_rejects_run_async_spawn_and_blocking",
         "init_subscriber_failure_rolls_back",
     ] {
         run_case(case);

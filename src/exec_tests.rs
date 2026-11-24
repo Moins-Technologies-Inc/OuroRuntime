@@ -128,3 +128,50 @@ fn panicking_driver_join_sets_timed_out_true() {
         "driver_exited must be set to true even when driver panics"
     );
 }
+
+/// White-box test killing Track B mutant D11 (I5): `Exec::run` must increment `tasks_live`
+/// *before* the spawned future is polled for the first time.
+#[test]
+fn exec_run_increments_tasks_live_before_first_poll() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("build isolated runtime");
+
+    let tasks_live = Arc::new(AtomicUsize::new(0));
+    let ex = Exec {
+        inner: Arc::new(ExecInner {
+            handle: rt.handle().clone(),
+            tasks_live: Arc::clone(&tasks_live),
+            threads: Arc::new(Mutex::new(Vec::new())),
+            driver: Mutex::new(None),
+            driver_exited: Arc::new((Mutex::new(false), Condvar::new())),
+        }),
+    };
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let helper = std::thread::spawn(move || {
+        let _sent = ready_tx.send(());
+        ex.run(async { 42_u32 }, Duration::from_secs(2))
+    });
+    ready_rx.recv().expect("helper started");
+
+    // Do NOT drive `rt` yet: poll `tasks_live` until the helper spawns the future.
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while tasks_live.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        tasks_live.load(Ordering::Acquire),
+        1,
+        "Exec::run must increment tasks_live BEFORE first poll of the spawned future"
+    );
+
+    // Now drive the runtime once so the queued task completes and the helper joins cleanly.
+    rt.block_on(async {
+        tokio::task::yield_now().await;
+    });
+    assert_eq!(helper.join().expect("helper join").expect("run ok"), 42);
+    assert_eq!(tasks_live.load(Ordering::Acquire), 0);
+    rt.shutdown_timeout(Duration::from_secs(1));
+}

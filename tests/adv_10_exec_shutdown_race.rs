@@ -80,10 +80,19 @@ fn run_once(spins: usize) {
     assert!(!report.timed_out);
 
     #[cfg(target_os = "linux")]
-    assert_eq!(
-        count_ouro_async_threads(),
-        0,
-        "ouro-async thread leaked after shutdown (spins={spins}, exec_ok={})",
-        exec_res.is_ok()
-    );
+    {
+        // Linux `pthread_join` can wake via `CLONE_CHILD_CLEARTID` microseconds before
+        // `exit_notify()` removes `/proc/self/task/<tid>`; allow a brief 50ms reap window
+        // while still failing deterministically if `ouro-async` leaked.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        while count_ouro_async_threads() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(
+            count_ouro_async_threads(),
+            0,
+            "ouro-async thread leaked after shutdown (spins={spins}, exec_ok={})",
+            exec_res.is_ok()
+        );
+    }
 }

@@ -82,9 +82,6 @@ pub fn exec() -> Result<Exec, ExecError> {
     let mut slot = EXEC_INSTANCE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if state.shutting_down.load(Ordering::Acquire) {
-        return Err(ExecError::ShuttingDown);
-    }
     match &*slot {
         ExecSlot::Running(existing) => {
             return Ok(Exec {
