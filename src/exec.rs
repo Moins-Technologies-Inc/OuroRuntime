@@ -261,6 +261,28 @@ fn log_exec_error(
     }
 }
 
+fn join_driver(join: JoinHandle<bool>, driver_exited: &(Mutex<bool>, Condvar)) -> bool {
+    match join.join() {
+        Ok(driver_timed_out) => driver_timed_out,
+        Err(_) => {
+            tracing::error!(
+                thread = "ouro-async",
+                "async driver thread panicked during shutdown"
+            );
+            // Ensure any concurrent internal waiters unblock even if `ouro-async` panicked.
+            {
+                let mut done = driver_exited
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *done = true;
+            }
+            driver_exited.1.notify_all();
+            true
+        }
+    }
+}
+
 /// Atomically transition the process into shutdown and stop `ouro-async` (invariants I4, I9, I11).
 ///
 /// Serialized with [`exec()`] under `EXEC_INSTANCE` (`L1`) so a racing lazy `exec()` can never
@@ -314,12 +336,14 @@ pub(crate) fn shutdown_executor(
         log_pool_thread_shutdown(caller_loc);
     }
     if from_async || from_pool {
+        // Snapshot live count before signalling `ouro-async` so the report truthfully reflects
+        // every live task (including in-flight async tasks such as `detach_report`) at call time.
+        let live_jobs = inner.tasks_live.load(Ordering::Acquire).max(1);
         if let Some(driver) = driver_opt
             && driver.shutdown_tx.send(timeout).is_err()
         {
             tracing::debug!("ouro-async already stopped before reentrant shutdown signal");
         }
-        let live_jobs = inner.tasks_live.load(Ordering::Acquire).max(1);
         return ShutdownReport {
             timed_out: true,
             live_jobs,
@@ -331,26 +355,7 @@ pub(crate) fn shutdown_executor(
         if driver.shutdown_tx.send(timeout).is_err() {
             tracing::debug!("ouro-async already stopped before shutdown signal");
         }
-        timed_out = match driver.join.join() {
-            Ok(driver_timed_out) => driver_timed_out,
-            Err(_) => {
-                tracing::error!(
-                    thread = "ouro-async",
-                    "async driver thread panicked during shutdown"
-                );
-                // Ensure any concurrent internal waiters unblock even if `ouro-async` panicked.
-                {
-                    let mut done = inner
-                        .driver_exited
-                        .0
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *done = true;
-                }
-                inner.driver_exited.1.notify_all();
-                true
-            }
-        };
+        timed_out = join_driver(driver.join, &inner.driver_exited);
     } else {
         // D1B-F5: another internal caller already took `driver`; wait until `ouro-async` exits.
         let mut done = inner

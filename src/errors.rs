@@ -281,3 +281,38 @@ impl RecvError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::ExecError;
+    use crate::error::Trace;
+
+    #[test]
+    fn exec_error_into_io_error_preserves_kinds_for_all_variants() {
+        let e1: io::Error = ExecError::NotInitialised {
+            trace: Trace::capture(),
+        }
+        .into();
+        assert_eq!(e1.kind(), io::ErrorKind::NotConnected);
+
+        let e2: io::Error = ExecError::ShuttingDown.into();
+        assert_eq!(e2.kind(), io::ErrorKind::BrokenPipe);
+
+        let e3: io::Error = ExecError::Build {
+            source: io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+            trace: Trace::capture(),
+        }
+        .into();
+        assert_eq!(e3.kind(), io::ErrorKind::PermissionDenied);
+
+        let e4: io::Error = ExecError::Spawn {
+            role: "ouro-async",
+            source: io::Error::new(io::ErrorKind::OutOfMemory, "oom"),
+            trace: Trace::capture(),
+        }
+        .into();
+        assert_eq!(e4.kind(), io::ErrorKind::OutOfMemory);
+    }
+}

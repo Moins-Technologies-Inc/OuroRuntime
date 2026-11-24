@@ -239,6 +239,7 @@ fn exec_core_r10_matrix_and_spike_s1_runtime_local_checks() {
     );
 
     // 5. Exec::run deadline + runtime-side drop guard + Panicked path (acceptance 10, A-F8).
+    //    Run under a 2s helper-thread watchdog so any regression dropping `timeout` fails fast (R07).
     let dropped = Arc::new(AtomicBool::new(false));
     let dropped_on_async = Arc::new(AtomicBool::new(false));
     let probe = DropProbe {
@@ -246,13 +247,22 @@ fn exec_core_r10_matrix_and_spike_s1_runtime_local_checks() {
         dropped_on_async: Arc::clone(&dropped_on_async),
     };
     let start = Instant::now();
-    let timed_out = ex.run(
-        async move {
-            let _keep = probe;
-            std::future::pending::<()>().await;
-        },
-        Duration::from_millis(30),
-    );
+    let ex_to = ex.clone();
+    let (to_tx, to_rx) = std::sync::mpsc::sync_channel(1);
+    let to_handle = std::thread::spawn(move || {
+        let res = ex_to.run(
+            async move {
+                let _keep = probe;
+                std::future::pending::<()>().await;
+            },
+            Duration::from_millis(30),
+        );
+        let _sent = to_tx.send(res);
+    });
+    let timed_out = to_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("Exec::run(pending(), 30ms) hung past 2s watchdog");
+    to_handle.join().expect("run timeout helper join");
     let elapsed = start.elapsed();
     assert!(
         matches!(timed_out, Err(RunError::Timeout)),
@@ -410,7 +420,9 @@ fn exec_core_r10_matrix_and_spike_s1_runtime_local_checks() {
                 .await;
             let can_job = ex_fut.async_spawn("await_cancel", std::future::pending::<u32>());
             can_job.abort();
-            let can = can_job.await;
+            let can = ouro_runtime::time::timeout(Duration::from_secs(2), can_job)
+                .await
+                .expect("aborted job await hung past 2s watchdog");
             (ok, pan, can)
         })
         .wait()
@@ -445,7 +457,10 @@ fn exec_core_r10_matrix_and_spike_s1_runtime_local_checks() {
 
     let aborted = ex.async_spawn("abort_me", std::future::pending::<()>());
     aborted.abort();
-    assert!(matches!(aborted.wait(), Err(JobError::Cancelled)));
+    assert!(matches!(
+        aborted.wait_timeout(Duration::from_secs(2)),
+        Err(JobError::Cancelled)
+    ));
 
     // Flake-free wait_timeout(Timeout): job blocks on a Gate until after wait_timeout returns!
     let slow_release = Gate::new();

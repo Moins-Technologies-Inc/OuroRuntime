@@ -185,6 +185,20 @@ fn env_and_app_kinds_matrix() {
         err4.contains("hot_fmt_span") && err4.contains("new") && err4.contains("close"),
         "hot-reloaded span_events=full must emit span lifecycle events:\n{err4}"
     );
+    // D1-F5: verify `format = "pretty"` (indented multi-line event with `in ` span context)
+    // and `ansi = "never"` (zero ANSI escape codes after hot fmt reload).
+    let after_reload = err4
+        .split("config applied with changes")
+        .nth(1)
+        .unwrap_or(&err4);
+    assert!(
+        after_reload.contains("\n    in "),
+        "hot-reloaded format=pretty must emit multi-line indented span context:\n{after_reload}"
+    );
+    assert!(
+        !after_reload.contains('\u{1b}'),
+        "hot-reloaded ansi=never must emit zero ANSI escape sequences:\n{after_reload}"
+    );
     assert_eq!(
         err4.matches("multicore requested without multicore feature")
             .count(),
