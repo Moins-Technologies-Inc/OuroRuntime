@@ -229,7 +229,16 @@ fn exec_core_r10_matrix_and_spike_s1_runtime_local_checks() {
     });
     assert!(matches!(b_wait, Err(JobError::Reentrant { .. })));
     assert!(matches!(b_run, Err(RunError::Reentrant { .. })));
-    assert!(b_panic.is_err(), "nested block_on_local must panic");
+    let panic_payload = b_panic.expect_err("nested block_on_local must panic");
+    let panic_msg = panic_payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic_payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        panic_msg.contains("ouro_runtime::Exec::block_on_local called from an async worker"),
+        "expected Ouro reentrancy panic message, got: {panic_msg:?}"
+    );
 
     // 6c. Inside Exec::blocking: on_async_worker() == false; Job::wait and Exec::run succeed.
     let ex_blk = ex.clone();
