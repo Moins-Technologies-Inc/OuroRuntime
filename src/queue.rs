@@ -19,6 +19,12 @@ use crate::reentrancy::reject_if_async_worker;
 use crate::sync_util::{WaitOutcome, wait_condvar_opt};
 
 /// Error returned by [`Producer::push`] when the [`Coalescing`] receiver has been dropped.
+///
+/// ```
+/// use ouro_runtime::queue::Gone;
+/// let err = Gone(("k", 1_u32));
+/// assert_eq!(err.0, ("k", 1));
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gone<T>(pub T);
 
@@ -31,6 +37,12 @@ impl<T> fmt::Display for Gone<T> {
 impl<T: fmt::Debug> std::error::Error for Gone<T> {}
 
 /// Item yielded by a [`Coalescing`] queue.
+///
+/// ```
+/// use ouro_runtime::queue::Item;
+/// let item = Item::Value("k", 7_u32);
+/// assert_eq!(item, Item::Value("k", 7));
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item<K, V> {
     /// Latest value for `K`, delivered in FIFO key insertion order.
@@ -119,6 +131,10 @@ impl<K: Eq + Hash + Clone, V> Producer<K, V> {
     /// If `key` is already queued, its value is replaced in place without changing its
     /// FIFO position. If adding a new key would exceed `capacity`, the queue is cleared,
     /// `dropped` accumulates the cleared count, and `(key, value)` is enqueued.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Gone`] carrying `(key, value)` if the [`Coalescing`] receiver has been dropped.
     ///
     /// ```
     /// use std::num::NonZeroUsize;
@@ -319,7 +335,10 @@ impl<K: Eq + Hash + Clone, V> Coalescing<K, V> {
 
     /// Block until an item arrives or every [`Producer`] is dropped.
     ///
-    /// Returns [`RecvError::Reentrant`] when called on an async worker (ruling R10).
+    /// # Errors
+    ///
+    /// Returns [`RecvError::Reentrant`] when called on an async worker (ruling R10),
+    /// or [`RecvError::Closed`] when every [`Producer`] has been dropped and the queue is empty.
     ///
     /// ```
     /// use std::num::NonZeroUsize;
@@ -405,14 +424,18 @@ impl<K: Eq + Hash + Clone, V> Coalescing<K, V> {
     /// Asynchronously wait for the next item, returning `None` when every [`Producer`]
     /// is dropped and the queue is empty.
     ///
-    /// ```no_run
+    /// ```
+    /// use std::future::Future;
     /// use std::num::NonZeroUsize;
+    /// use std::pin::pin;
+    /// use std::task::{Context, Poll, Waker};
     /// use ouro_runtime::queue::Coalescing;
-    /// async fn drain() {
-    ///     let (tx, rx) = Coalescing::<u32, u32>::new(NonZeroUsize::new(4).unwrap());
-    ///     drop(tx);
-    ///     assert!(rx.next().await.is_none());
-    /// }
+    ///
+    /// let (tx, rx) = Coalescing::<u32, u32>::new(NonZeroUsize::new(4).unwrap());
+    /// drop(tx);
+    /// let mut fut = pin!(rx.next());
+    /// let mut cx = Context::from_waker(Waker::noop());
+    /// assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(None));
     /// ```
     pub async fn next(&self) -> Option<Item<K, V>> {
         loop {

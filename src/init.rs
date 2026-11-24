@@ -25,6 +25,12 @@ use crate::log_setup::{
 use crate::panic_hook::install_panic_hook;
 
 /// Static identity of the running Ouro application.
+///
+/// ```
+/// use ouro_runtime::{AppInfo, AppKind};
+/// let app = AppInfo { name: "demo", version: "0.1.0", kind: AppKind::Cli };
+/// assert_eq!(app.kind, AppKind::Cli);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppInfo {
     /// Short application identifier.
@@ -78,6 +84,12 @@ pub struct Applied {
 }
 
 /// Outcome of [`Runtime::shutdown`].
+///
+/// ```
+/// use ouro_runtime::ShutdownReport;
+/// let rep = ShutdownReport { timed_out: false, live_jobs: 0 };
+/// assert!(!rep.timed_out);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShutdownReport {
     /// Whether runtime shutdown had live work remaining at completion (including when called

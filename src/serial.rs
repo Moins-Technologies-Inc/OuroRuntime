@@ -13,6 +13,12 @@ use crate::reentrancy::PoolThreadGuard;
 use crate::sync_util::LiveTaskGuard;
 
 /// Error returned by [`Serial::try_send`].
+///
+/// ```
+/// use ouro_runtime::SendError;
+/// let err = SendError::Full(42_u32);
+/// assert_eq!(err, SendError::Full(42));
+/// ```
 #[derive(Debug, PartialEq, Eq)]
 pub enum SendError<M> {
     /// The queue currently holds at least `capacity` waiting messages.

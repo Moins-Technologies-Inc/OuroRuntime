@@ -9,6 +9,11 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 /// Configured log verbosity level.
+///
+/// ```
+/// use ouro_runtime::Level;
+/// assert!(Level::Error < Level::Debug);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Level {
@@ -112,6 +117,11 @@ impl TargetMap {
 }
 
 /// Individual log sink kind.
+///
+/// ```
+/// use ouro_runtime::Sink;
+/// assert_ne!(Sink::Auto, Sink::Stderr);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Sink {
@@ -163,6 +173,11 @@ impl Default for Sinks {
 }
 
 /// Log line format for text sinks.
+///
+/// ```
+/// use ouro_runtime::Format;
+/// assert_ne!(Format::Compact, Format::Pretty);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Format {
@@ -175,6 +190,11 @@ pub enum Format {
 }
 
 /// ANSI colour policy for text sinks.
+///
+/// ```
+/// use ouro_runtime::AnsiMode;
+/// assert_ne!(AnsiMode::Always, AnsiMode::Never);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AnsiMode {
@@ -187,6 +207,11 @@ pub enum AnsiMode {
 }
 
 /// Span lifecycle event formatting policy.
+///
+/// ```
+/// use ouro_runtime::SpanEvents;
+/// assert_ne!(SpanEvents::None, SpanEvents::Full);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SpanEvents {
@@ -203,6 +228,11 @@ pub enum SpanEvents {
 }
 
 /// Log file rotation schedule.
+///
+/// ```
+/// use ouro_runtime::Rotation;
+/// assert_ne!(Rotation::Daily, Rotation::Never);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Rotation {
@@ -215,6 +245,12 @@ pub enum Rotation {
 }
 
 /// File sink configuration (`[log.file]`).
+///
+/// ```
+/// use ouro_runtime::{FileSink, Rotation};
+/// assert_eq!(FileSink::DEFAULT.rotation, Rotation::Daily);
+/// assert_eq!(FileSink::DEFAULT.keep, 7);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FileSink {
