@@ -13,6 +13,7 @@ mod job;
 pub mod log_setup;
 mod redact;
 mod reentrancy;
+mod serial;
 
 pub use config::{
     AnsiMode, BudgetWarning, FileSink, Format, Level, LogConfig, Rotation, RuntimeConfig, Sink,
@@ -25,6 +26,7 @@ pub use job::{Job, JobFuture};
 pub use log_setup::CapturedEvent;
 pub use redact::Redacted;
 pub use reentrancy::on_async_worker;
+pub use serial::{Batch, SendError, Serial};
 
 /// Tokio time primitives for code already executing inside `Exec` context (ruling R13).
 pub mod time {

@@ -14,6 +14,7 @@ use crate::errors::{ExecError, RunError};
 use crate::init::{ShutdownReport, process_state};
 use crate::job::{Job, JobCompletionGuard, JobSlot};
 use crate::reentrancy::{AsyncWorkerGuard, PollGuardFuture, on_async_worker};
+use crate::serial::{Batch, Serial};
 
 /// Metadata about a registered long-lived runtime thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,6 +233,37 @@ impl Exec {
             guard.complete(output);
         });
         Job::new(slot, join.abort_handle(), self.inner.handle.clone())
+    }
+
+    /// Bounded FIFO serial queue: one batch at a time on the elastic blocking pool.
+    ///
+    /// At most `capacity` messages wait; undrained leftovers remain at the front of the
+    /// next batch (F26). A panicking batch is logged and the queue restarts up to
+    /// `runtime.serial_restarts` times before returning [`crate::SendError::Gone`].
+    ///
+    /// ```no_run
+    /// # use std::num::NonZeroUsize;
+    /// # let exec = ouro_runtime::exec().unwrap();
+    /// let serial = exec.serial("demo", NonZeroUsize::new(8).unwrap(), 0_u64, |sum, batch| {
+    ///     for n in batch.drain() {
+    ///         *sum += n;
+    ///     }
+    /// });
+    /// serial.try_send(10).unwrap();
+    /// ```
+    #[must_use]
+    pub fn serial<S, M>(
+        &self,
+        name: &'static str,
+        capacity: NonZeroUsize,
+        state: S,
+        on_batch: impl FnMut(&mut S, &mut Batch<'_, M>) + Send + 'static,
+    ) -> Serial<M>
+    where
+        S: Send + 'static,
+        M: Send + 'static,
+    {
+        Serial::spawn_new(self.inner.handle.clone(), name, capacity, state, on_batch)
     }
 
     /// Synchronous bridge: run `fut` on the runtime bounded by `deadline`.
