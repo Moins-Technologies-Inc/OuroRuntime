@@ -1,0 +1,23 @@
+# SonarQube scan caller (OuroHub #148, plan CI-003).
+# Managed by OuroHub scripts/sonar/link.py from .github/workflow-templates/sonar.yml.
+# Per-repository overrides may be added in a `with:` block directly between `uses:` and `secrets:`
+# (manifest_paths, exclusions, clippy); valid overrides survive updates. To own this file yourself
+# and have link.py leave it alone, add the line `# ouro-sonar: custom`.
+name: sonar
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  sonar:
+    permissions:
+      contents: read
+    uses: Moins-Technologies-Inc/OuroHub/.github/workflows/ci-sonar.yml@fa9e9633b6fdd105cacd845faa5f97c6a0fcf328
+    secrets:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_PROJECT_KEY: ${{ secrets.SONAR_PROJECT_KEY }}
+      SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
