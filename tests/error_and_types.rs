@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use ouro_config::Section;
 use ouro_runtime::error::{self, Trace};
 use ouro_runtime::{
-    AppInfo, AppKind, ApplyError, ExecError, InitError, InvalidFilterError, JobError, LogConfig,
-    RecvError, Redacted, ReloadError, RunError, RuntimeConfig, SendError, ShutdownReport,
-    SubscriberError, exec, perf_span, queue,
+    AppInfo, AppKind, ApplyError, ExecError, FaultError, HookError, InitError, InvalidFilterError,
+    JobError, LogConfig, RecvError, Redacted, RelaunchError, ReloadError, RunError, RuntimeConfig,
+    SendError, ShutdownReport, SubscriberError, exec, perf_span, queue,
 };
 use tracing_subscriber::layer::SubscriberExt;
 
@@ -153,6 +153,9 @@ fn public_error_types_are_send_sync_error() {
     assert_err::<RecvError>();
     assert_err::<SendError<u32>>();
     assert_err::<queue::Gone<u32>>();
+    assert_err::<HookError>();
+    assert_err::<RelaunchError>();
+    assert_err::<FaultError>();
 
     let _info = AppInfo {
         name: "test",

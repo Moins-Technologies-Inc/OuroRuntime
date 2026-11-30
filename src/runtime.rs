@@ -101,6 +101,7 @@ pub struct ShutdownReport {
 }
 
 struct ProcessState {
+    app_name: &'static str,
     runtime_cfg: Mutex<RuntimeConfig>,
 }
 
@@ -138,6 +139,11 @@ pub(crate) fn current_runtime_config() -> Option<RuntimeConfig> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn current_app_name() -> &'static str {
+    PROCESS_STATE.get().map_or("ouro", |ps| ps.app_name)
 }
 
 fn update_process_runtime_config(cfg: &RuntimeConfig) {
@@ -302,6 +308,7 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
     install_panic_hook();
 
     drop(PROCESS_STATE.set(ProcessState {
+        app_name: app.name,
         runtime_cfg: Mutex::new(rt_cfg.clone()),
     }));
     init_guard.commit();
