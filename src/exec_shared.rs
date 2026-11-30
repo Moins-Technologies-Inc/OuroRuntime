@@ -37,13 +37,14 @@ pub(crate) struct ExecShared {
     pub(crate) parallel: AtomicBool,
     pub(crate) tasks_live: AtomicUsize,
     pub(crate) tasks_panicked: AtomicUsize,
-    pub(crate) pool_threads: AtomicUsize,
+    pub(crate) pool_threads: Arc<AtomicUsize>,
 }
 
 impl ExecShared {
     pub(crate) fn new(cfg: &RuntimeConfig) -> (Self, watch::Receiver<bool>, watch::Receiver<bool>) {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (bol_drained_tx, bol_drained_rx) = watch::channel(false);
+        let pool_threads = Arc::new(AtomicUsize::new(0));
         let shared = Self {
             bol_admission: Arc::new(Semaphore::new(SEMAPHORE_CAP)),
             admission: Arc::new(Semaphore::new(SEMAPHORE_CAP)),
@@ -54,7 +55,10 @@ impl ExecShared {
                 name: "ouro-async".to_owned(),
                 role: "async",
             },
-            blocking_queue: Arc::new(BlockingQueue::new(usize::from(*cfg.blocking_max()))),
+            blocking_queue: Arc::new(BlockingQueue::new(
+                usize::from(*cfg.blocking_max()),
+                Arc::clone(&pool_threads),
+            )),
             parallel_min_items: AtomicU32::new(*cfg.parallel_min_items()),
             shutdown_timeout_ms: AtomicU64::new(u64::from(*cfg.shutdown_timeout_ms())),
             serial_restarts: AtomicU8::new(*cfg.serial_restarts()),
@@ -67,7 +71,7 @@ impl ExecShared {
             parallel: AtomicBool::new(false),
             tasks_live: AtomicUsize::new(0),
             tasks_panicked: AtomicUsize::new(0),
-            pool_threads: AtomicUsize::new(0),
+            pool_threads,
         };
         (shared, shutdown_rx, bol_drained_rx)
     }

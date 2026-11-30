@@ -4,12 +4,14 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::Thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::tls::RuntimeLogGuard;
 
 /// Minimum interval between blocking-pool saturation warnings (milliseconds; CORE-010 §5/§6).
 const SATURATION_WARN_INTERVAL_MS: u64 = 60_000;
+/// Minimum head-task queue age before a pool at `pool_threads >= blocking_max` triggers stealing (`R3-B2`).
+const POOL_CAP_STEAL_AGE: Duration = Duration::from_millis(1);
 
 /// Outcome signalled over the blocking-job completion channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +26,7 @@ type BlockingWork = Box<dyn FnOnce() + Send>;
 
 struct BlockingTask {
     started: AtomicBool,
+    enqueued_at: Instant,
     work: Mutex<Option<BlockingWork>>,
 }
 
@@ -83,26 +86,43 @@ struct QueueState {
     queue: VecDeque<Arc<BlockingTask>>,
 }
 
-/// RAII registration for a pool thread parked in `wait_future_with_stealing` (`R2-B1`).
+/// RAII registration for a pool thread parked in `wait_future_with_stealing` (`R2-B1`, `R3-B1`).
 ///
-/// Removes `waiter_id` from `pool_waiters` on `Drop`, and baton-passes to the next waiter if
-/// `enqueue()` already popped `waiter_id` or queued work remains while saturated without this
-/// waiter running a task.
+/// Call [`PoolWaiterGuard::disarm_after_park`] on the normal wake path so no extra waiter is
+/// unparked until the caller actually exits `wait_future_with_stealing` with an unconsumed baton.
+/// `Drop` remains as an unwind-safety net if the caller panics while still armed.
 pub(crate) struct PoolWaiterGuard<'a> {
     queue: &'a BlockingQueue,
     waiter_id: u64,
-    ran_task: bool,
+    armed: bool,
 }
 
 impl PoolWaiterGuard<'_> {
-    pub(crate) fn mark_ran_task(&mut self) {
-        self.ran_task = true;
+    /// Remove `waiter_id` from `pool_waiters` if still present and mark this guard disarmed
+    /// without unparking another waiter. Returns `true` if another thread already popped us.
+    pub(crate) fn disarm_after_park(mut self) -> bool {
+        self.armed = false;
+        let mut waiters = self
+            .queue
+            .pool_waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = waiters.iter().position(|(id, _)| *id == self.waiter_id) {
+            let _removed = waiters.swap_remove(pos);
+            false
+        } else {
+            true
+        }
     }
 }
 
 impl Drop for PoolWaiterGuard<'_> {
     fn drop(&mut self) {
-        let next_waiter = {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let was_popped = {
             let mut waiters = self
                 .queue
                 .pool_waiters
@@ -110,23 +130,13 @@ impl Drop for PoolWaiterGuard<'_> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(pos) = waiters.iter().position(|(id, _)| *id == self.waiter_id) {
                 let _removed = waiters.swap_remove(pos);
-                if !self.ran_task
-                    && self.queue.is_saturated()
-                    && self.queue.blocking_queued.load(Ordering::Acquire) > 0
-                {
-                    waiters.pop().map(|(_, t)| t)
-                } else {
-                    None
-                }
-            } else if !self.ran_task {
-                // `enqueue()` already popped our `waiter_id`; baton-pass so the wakeup is not lost.
-                waiters.pop().map(|(_, t)| t)
+                false
             } else {
-                None
+                true
             }
         };
-        if let Some(t) = next_waiter {
-            t.unpark();
+        if was_popped && self.queue.blocking_queued.load(Ordering::Acquire) > 0 {
+            self.queue.wake_one_waiter();
         }
     }
 }
@@ -152,6 +162,7 @@ pub(crate) struct BlockingQueue {
     pool_waiters: Mutex<Vec<(u64, Thread)>>,
     next_waiter_id: AtomicU64,
     active_workers: AtomicUsize,
+    pool_threads: Arc<AtomicUsize>,
     pub(crate) blocking_queued: AtomicUsize,
     blocking_max: usize,
     start_instant: Instant,
@@ -159,7 +170,7 @@ pub(crate) struct BlockingQueue {
 }
 
 impl BlockingQueue {
-    pub(crate) fn new(blocking_max: usize) -> Self {
+    pub(crate) fn new(blocking_max: usize, pool_threads: Arc<AtomicUsize>) -> Self {
         Self {
             queue: Mutex::new(QueueState {
                 closed: false,
@@ -168,6 +179,7 @@ impl BlockingQueue {
             pool_waiters: Mutex::new(Vec::new()),
             next_waiter_id: AtomicU64::new(1),
             active_workers: AtomicUsize::new(0),
+            pool_threads,
             blocking_queued: AtomicUsize::new(0),
             blocking_max: blocking_max.max(1),
             start_instant: Instant::now(),
@@ -175,9 +187,30 @@ impl BlockingQueue {
         }
     }
 
-    /// Returns `true` when active blocking-pool workers have reached `blocking_max`.
+    /// Returns `true` when live blocking-pool OS threads have reached `blocking_max`.
+    pub(crate) fn pool_at_cap(&self) -> bool {
+        self.pool_threads.load(Ordering::Acquire) >= self.blocking_max
+    }
+
+    /// Returns `true` when active blocking-pool workers have reached `blocking_max`, OR when
+    /// live pool threads are at `blocking_max` and the head unstarted task has waited >= 1 ms
+    /// (`R3-B2`).
     pub(crate) fn is_saturated(&self) -> bool {
-        self.active_workers.load(Ordering::Acquire) >= self.blocking_max
+        if self.active_workers.load(Ordering::Acquire) >= self.blocking_max {
+            return true;
+        }
+        if !self.pool_at_cap() || self.blocking_queued.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let state = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .queue
+            .iter()
+            .find(|t| !t.started.load(Ordering::Acquire))
+            .is_some_and(|t| t.enqueued_at.elapsed() >= POOL_CAP_STEAL_AGE)
     }
 
     /// Pop and unpark one registered pool waiter, if any.
@@ -201,6 +234,7 @@ impl BlockingQueue {
     pub(crate) fn enqueue(self: &Arc<Self>, work: BlockingWork) -> Arc<BlockingCancelHandle> {
         let task = Arc::new(BlockingTask {
             started: AtomicBool::new(false),
+            enqueued_at: Instant::now(),
             work: Mutex::new(Some(work)),
         });
 
@@ -238,8 +272,9 @@ impl BlockingQueue {
             });
         }
 
-        // Wake one parked pool thread when saturated so nested blocking work cannot deadlock.
-        if self.is_saturated() {
+        // Wake one parked pool thread when saturated or at pool_threads cap so nested blocking
+        // work cannot deadlock (including when an unwrapped `spawn_blocking` occupies a slot).
+        if self.is_saturated() || self.pool_at_cap() {
             self.wake_one_waiter();
         }
 
@@ -282,7 +317,7 @@ impl BlockingQueue {
                 self.blocking_queued.fetch_sub(1, Ordering::AcqRel);
                 // If we are at `blocking_max` and more queued tasks remain, wake one parked
                 // pool waiter before running `f()` so nested work cannot stall.
-                if has_more && self.is_saturated() {
+                if has_more && (self.is_saturated() || self.pool_at_cap()) {
                     self.wake_one_waiter();
                 }
                 let work = task
@@ -311,7 +346,7 @@ impl BlockingQueue {
         PoolWaiterGuard {
             queue: self,
             waiter_id,
-            ran_task: false,
+            armed: true,
         }
     }
 
@@ -353,6 +388,14 @@ impl BlockingQueue {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn pool_waiters_len(&self) -> usize {
+        self.pool_waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
     fn maybe_warn_saturation(&self, queued: usize) {
         let now_ms = u64::try_from(self.start_instant.elapsed().as_millis())
             .unwrap_or(u64::MAX)
@@ -376,7 +419,7 @@ mod tests {
 
     #[test]
     fn enqueue_after_cancel_unstarted_drops_work_immediately() {
-        let q = Arc::new(BlockingQueue::new(4));
+        let q = Arc::new(BlockingQueue::new(4, Arc::new(AtomicUsize::new(0))));
         q.cancel_unstarted();
 
         let dropped = Arc::new(AtomicBool::new(false));
@@ -401,7 +444,7 @@ mod tests {
 
     #[test]
     fn pool_waiter_guard_removes_self_on_drop() {
-        let q = BlockingQueue::new(4);
+        let q = BlockingQueue::new(4, Arc::new(AtomicUsize::new(0)));
         {
             let _g1 = q.register_pool_waiter(std::thread::current());
             let _g2 = q.register_pool_waiter(std::thread::current());

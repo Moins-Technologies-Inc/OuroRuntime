@@ -3,7 +3,7 @@
 use core::cell::Cell;
 
 /// Maximum inline blocking-task steal nesting depth on a single pool thread.
-const MAX_STEAL_DEPTH: usize = 32;
+pub(crate) const MAX_STEAL_DEPTH: usize = 32;
 
 thread_local! {
     /// R10 async-worker flag: true on `ouro-async` and while polling `async_spawn`/`block_on_local`.
@@ -124,6 +124,12 @@ impl Drop for RuntimeLogGuard {
     fn drop(&mut self) {
         IN_RUNTIME_LOG.with(|c| c.set(false));
     }
+}
+
+/// Returns `true` if this thread is below `MAX_STEAL_DEPTH` and may steal blocking tasks.
+#[must_use]
+pub(crate) fn can_steal() -> bool {
+    STEAL_DEPTH.with(|c| c.get() < MAX_STEAL_DEPTH)
 }
 
 /// Bounded depth guard for inline blocking-task stealing on pool threads.

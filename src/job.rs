@@ -16,7 +16,7 @@ use crate::blocking_pool::{BlockingCancelHandle, BlockingOutcome};
 use crate::error::{self, Trace};
 use crate::errors::JobError;
 use crate::exec_shared::ExecShared;
-use crate::tls::{RuntimeLogGuard, StealDepthGuard, on_async_worker, on_pool_thread};
+use crate::tls::{RuntimeLogGuard, StealDepthGuard, can_steal, on_async_worker, on_pool_thread};
 
 struct ThreadWaker(Thread);
 
@@ -45,13 +45,11 @@ pub(crate) fn wait_future_with_stealing<F: Future + Unpin>(
     let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
     let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
     let mut cx = Context::from_waker(&waker);
-    let mut ran_any_task = false;
+    let mut pending_baton = false;
 
-    let baton_pass_on_exit = |ran_any: bool| {
-        if !ran_any
-            && on_pool_thread()
+    let baton_pass_on_exit = |pending: bool| {
+        if pending
             && let Some(sh) = shared
-            && sh.blocking_queue.is_saturated()
             && sh.blocking_queue.blocking_queued.load(Ordering::Acquire) > 0
         {
             sh.blocking_queue.wake_one_waiter();
@@ -60,40 +58,52 @@ pub(crate) fn wait_future_with_stealing<F: Future + Unpin>(
 
     loop {
         if let Poll::Ready(res) = Pin::new(&mut fut).poll(&mut cx) {
-            baton_pass_on_exit(ran_any_task);
+            baton_pass_on_exit(pending_baton);
             return WaitOutcome::Completed(res);
         }
         if let Some(d) = timeout
             && d.is_zero()
         {
-            baton_pass_on_exit(ran_any_task);
+            baton_pass_on_exit(pending_baton);
             return WaitOutcome::TimedOut;
         }
         if let Some(dl) = deadline
             && Instant::now() >= dl
         {
-            baton_pass_on_exit(ran_any_task);
+            baton_pass_on_exit(pending_baton);
             return WaitOutcome::TimedOut;
         }
 
+        let mut cap_park_1ms = false;
         let waiter_guard = if on_pool_thread()
+            && can_steal()
             && let Some(sh) = shared
         {
             if sh.blocking_queue.is_saturated()
                 && let Some(_steal_guard) = StealDepthGuard::try_enter()
-                && sh.blocking_queue.try_run_one()
             {
-                ran_any_task = true;
-                continue;
+                let ran = sh.blocking_queue.try_run_one();
+                pending_baton = false;
+                if ran {
+                    continue;
+                }
             }
-            let mut guard = sh.blocking_queue.register_pool_waiter(thread::current());
+            let guard = sh.blocking_queue.register_pool_waiter(thread::current());
             if sh.blocking_queue.is_saturated()
                 && let Some(_steal_guard) = StealDepthGuard::try_enter()
-                && sh.blocking_queue.try_run_one()
             {
-                guard.mark_ran_task();
-                ran_any_task = true;
-                continue;
+                let ran = sh.blocking_queue.try_run_one();
+                pending_baton = false;
+                if ran {
+                    let _was_popped = guard.disarm_after_park();
+                    continue;
+                }
+            }
+            if sh.blocking_queue.pool_at_cap()
+                && !sh.blocking_queue.is_saturated()
+                && sh.blocking_queue.blocking_queued.load(Ordering::Acquire) > 0
+            {
+                cap_park_1ms = true;
             }
             Some(guard)
         } else {
@@ -104,15 +114,26 @@ pub(crate) fn wait_future_with_stealing<F: Future + Unpin>(
             (Some(_), Some(dl)) => {
                 let now = Instant::now();
                 if now >= dl {
-                    drop(waiter_guard);
-                    baton_pass_on_exit(ran_any_task);
+                    if let Some(guard) = waiter_guard {
+                        pending_baton |= guard.disarm_after_park();
+                    }
+                    baton_pass_on_exit(pending_baton);
                     return WaitOutcome::TimedOut;
                 }
-                thread::park_timeout(dl.saturating_duration_since(now));
+                let remaining = dl.saturating_duration_since(now);
+                let park_dur = if cap_park_1ms {
+                    remaining.min(Duration::from_millis(1))
+                } else {
+                    remaining
+                };
+                thread::park_timeout(park_dur);
             }
+            _ if cap_park_1ms => thread::park_timeout(Duration::from_millis(1)),
             _ => thread::park(),
         }
-        drop(waiter_guard);
+        if let Some(guard) = waiter_guard {
+            pending_baton |= guard.disarm_after_park();
+        }
     }
 }
 
@@ -459,5 +480,65 @@ fn map_blocking_join<R>(
                 Err(JobError::ShuttingDown)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::RuntimeConfig;
+    use crate::tls::{MAX_STEAL_DEPTH, mark_pool_thread};
+    use std::sync::Barrier;
+
+    #[test]
+    fn max_steal_depth_skips_pool_waiter_registration() {
+        let (shared, _s_rx, _b_rx) = ExecShared::new(&RuntimeConfig::default());
+        let shared = Arc::new(shared);
+        let shared_obs = Arc::clone(&shared);
+
+        let started = Arc::new(Barrier::new(2));
+        let started_obs = Arc::clone(&started);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_obs = Arc::clone(&done);
+
+        let observer = thread::spawn(move || {
+            started_obs.wait();
+            let mut max_waiters = 0usize;
+            while !done_obs.load(Ordering::Acquire) {
+                max_waiters = max_waiters.max(shared_obs.blocking_queue.pool_waiters_len());
+                thread::sleep(Duration::from_millis(1));
+            }
+            max_waiters
+        });
+
+        let pool_thread = thread::spawn(move || {
+            mark_pool_thread();
+            let mut guards = Vec::with_capacity(MAX_STEAL_DEPTH);
+            for _ in 0..MAX_STEAL_DEPTH {
+                guards.push(StealDepthGuard::try_enter().expect("enter steal depth"));
+            }
+            assert!(
+                StealDepthGuard::try_enter().is_none(),
+                "must be at MAX_STEAL_DEPTH"
+            );
+
+            started.wait();
+            let outcome = wait_future_with_stealing(
+                core::future::pending::<()>(),
+                Some(Duration::from_millis(40)),
+                Some(&shared),
+            );
+            done.store(true, Ordering::Release);
+            drop(guards);
+            matches!(outcome, WaitOutcome::TimedOut)
+        });
+
+        let timed_out = pool_thread.join().expect("pool thread join");
+        let max_waiters = observer.join().expect("observer join");
+        assert!(timed_out, "timed wait must return WaitOutcome::TimedOut");
+        assert_eq!(
+            max_waiters, 0,
+            "pool_waiters must stay empty during timed wait at MAX_STEAL_DEPTH"
+        );
     }
 }
