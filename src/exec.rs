@@ -90,7 +90,7 @@ pub fn exec() -> Result<Exec, ExecError> {
 /// Handle to the single shared OuroCore executor.
 #[derive(Clone)]
 pub struct Exec {
-    inner: Arc<ExecInner>,
+    pub(crate) inner: Arc<ExecInner>,
 }
 
 impl Exec {
@@ -247,7 +247,9 @@ impl Exec {
     /// Registered long-lived runtime threads.
     #[must_use]
     pub fn threads(&self) -> Vec<ThreadInfo> {
-        vec![self.inner.shared.ouro_async_info.clone()]
+        let mut out = vec![self.inner.shared.ouro_async_info.clone()];
+        out.extend(self.inner.shared.dedicated_snapshot());
+        out
     }
 
     /// Current thread and CPU budget.
@@ -273,7 +275,7 @@ fn block_on_local_panic(caller: &'static Location<'static>, msg: &'static str) -
 }
 
 /// Zero-Box poll wrapper using `std::pin::pin!` + `poll_fn` (`D1-F3`).
-async fn run_with_poll_guard<F: Future>(
+pub(crate) async fn run_with_poll_guard<F: Future>(
     name: &'static str,
     shared: &ExecShared,
     log_panic: bool,

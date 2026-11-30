@@ -1,13 +1,17 @@
-//! Process runtime for OuroCore (`ouro-runtime`, CORE-010 rev 6.6 Slice 1a).
+//! Process runtime for OuroCore (`ouro-runtime`, CORE-010 rev 6.6).
 //!
 //! Owns the single shared executor ([`Exec`]), tracing initialisation ([`init`], [`Runtime`]),
-//! R10 reentrancy detection ([`on_async_worker`]), and shared error discipline ([`error`]).
+//! R10 reentrancy detection ([`on_async_worker`]), timers, channels, Linux fd readiness,
+//! dedicated threads, CPU jobs, and shared error discipline ([`error`]).
 
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod blocking_pool;
+pub mod chan;
 mod config;
+mod cpu;
+mod dedicated;
 pub mod error;
 mod errors;
 mod exec;
@@ -17,7 +21,10 @@ mod job;
 mod logging;
 mod redacted;
 mod runtime;
+mod timers;
 mod tls;
+#[cfg(target_os = "linux")]
+mod watch_fd;
 
 /// Tokio time types re-exported for code already inside [`Exec`] context (R13).
 pub mod time {
@@ -29,15 +36,19 @@ pub use config::{
     AnsiMode, FileSink, Format, Level, LogConfig, Rotation, RuntimeConfig, SinkKind, Sinks,
     SpanEvents, TargetMap,
 };
+pub use dedicated::{Dedicated, DedicatedCtx};
 pub use errors::{
-    ApplyError, ExecError, InitError, InvalidFilterError, JobError, ReloadError, RunError,
-    SubscriberError,
+    ApplyError, ExecError, InitError, InvalidFilterError, JobError, RecvError, ReloadError,
+    RunError, SubscriberError,
 };
 #[doc(hidden)]
 pub use exec::JobFuture;
 pub use exec::{Exec, Job, ThreadBudget, ThreadInfo, exec, on_async_worker};
 pub use redacted::Redacted;
 pub use runtime::{AppInfo, AppKind, Applied, Runtime, ShutdownReport, init};
+pub use timers::{Deadline, Interval, Timer};
+#[cfg(target_os = "linux")]
+pub use watch_fd::{FdWatch, FdWatchStream, Interest, Ready};
 
 /// Create a `debug`-level tracing span on target `"ouro_perf"`.
 ///

@@ -326,3 +326,38 @@ impl RunError {
         }
     }
 }
+
+/// Errors returned by synchronous channel and queue receives ([`crate::chan`]).
+///
+/// ```
+/// use ouro_runtime::RecvError;
+///
+/// let err = RecvError::Closed;
+/// assert_eq!(err.to_string(), "channel closed");
+/// ```
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum RecvError {
+    /// All senders or producers were dropped and no messages remain.
+    #[error("channel closed")]
+    Closed,
+    /// A timed receive elapsed before any message arrived.
+    #[error("channel receive timed out")]
+    Timeout,
+    /// A blocking receive was attempted on an async worker thread (R10).
+    #[error("blocking receive refused on an async worker thread (R10)")]
+    Reentrant {
+        /// Creation-site trace.
+        trace: Trace,
+    },
+}
+
+impl RecvError {
+    #[cfg(any(debug_assertions, feature = "error-trace"))]
+    pub(crate) fn trace(&self) -> Option<&Trace> {
+        match self {
+            Self::Reentrant { trace } => Some(trace),
+            Self::Closed | Self::Timeout => None,
+        }
+    }
+}

@@ -38,6 +38,11 @@ pub(crate) struct ExecShared {
     pub(crate) tasks_live: AtomicUsize,
     pub(crate) tasks_panicked: AtomicUsize,
     pub(crate) pool_threads: Arc<AtomicUsize>,
+    pub(crate) cpu_semaphore: Arc<Semaphore>,
+    pub(crate) cpu_permits_used: AtomicUsize,
+    pub(crate) fd_watches: AtomicUsize,
+    dedicated_next_id: AtomicU64,
+    dedicated_threads: Mutex<Vec<(u64, ThreadInfo)>>,
 }
 
 impl ExecShared {
@@ -72,6 +77,11 @@ impl ExecShared {
             tasks_live: AtomicUsize::new(0),
             tasks_panicked: AtomicUsize::new(0),
             pool_threads,
+            cpu_semaphore: Arc::new(Semaphore::new(1)),
+            cpu_permits_used: AtomicUsize::new(0),
+            fd_watches: AtomicUsize::new(0),
+            dedicated_next_id: AtomicU64::new(1),
+            dedicated_threads: Mutex::new(Vec::new()),
         };
         (shared, shutdown_rx, bol_drained_rx)
     }
@@ -79,6 +89,7 @@ impl ExecShared {
     pub(crate) fn close_and_signal(&self) {
         self.bol_admission.close();
         self.admission.close();
+        self.cpu_semaphore.close();
         let _prev = self.shutdown_tx.send_replace(true);
         if self.bol_admission.available_permits() == SEMAPHORE_CAP {
             let _prev = self.bol_drained_tx.send_replace(true);
@@ -86,6 +97,32 @@ impl ExecShared {
         if self.admission.available_permits() == SEMAPHORE_CAP {
             notify_drain_done(&self.drain_done);
         }
+    }
+
+    pub(crate) fn register_dedicated(&self, info: ThreadInfo) -> u64 {
+        let id = self.dedicated_next_id.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self
+            .dedicated_threads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.push((id, info));
+        id
+    }
+
+    pub(crate) fn unregister_dedicated(&self, id: u64) {
+        let mut guard = self
+            .dedicated_threads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|(entry_id, _)| *entry_id != id);
+    }
+
+    pub(crate) fn dedicated_snapshot(&self) -> Vec<ThreadInfo> {
+        let guard = self
+            .dedicated_threads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.iter().map(|(_, info)| info.clone()).collect()
     }
 
     pub(crate) fn live_count(&self) -> usize {

@@ -220,6 +220,11 @@ pub(crate) enum JobHandle {
         rx: oneshot::Receiver<BlockingOutcome>,
         cancel: Arc<BlockingCancelHandle>,
     },
+    Cpu {
+        rx: oneshot::Receiver<BlockingOutcome>,
+        cancel: Arc<Mutex<Option<Arc<BlockingCancelHandle>>>>,
+        abort: tokio::task::AbortHandle,
+    },
 }
 
 pub(crate) enum JobInner<R> {
@@ -271,6 +276,25 @@ impl<R> Job<R> {
         Self {
             inner: JobInner::Live {
                 handle: JobHandle::Blocking { rx, cancel },
+                slot,
+                explicit_abort: Arc::new(AtomicBool::new(false)),
+                shared,
+            },
+            name,
+        }
+    }
+
+    pub(crate) fn from_cpu(
+        name: &'static str,
+        rx: oneshot::Receiver<BlockingOutcome>,
+        cancel: Arc<Mutex<Option<Arc<BlockingCancelHandle>>>>,
+        abort: tokio::task::AbortHandle,
+        slot: Arc<ReportSlot<R>>,
+        shared: Arc<ExecShared>,
+    ) -> Self {
+        Self {
+            inner: JobInner::Live {
+                handle: JobHandle::Cpu { rx, cancel, abort },
                 slot,
                 explicit_abort: Arc::new(AtomicBool::new(false)),
                 shared,
@@ -340,6 +364,26 @@ impl<R> Job<R> {
                         }
                     }
                 }
+                JobHandle::Cpu { rx, cancel, .. } => {
+                    if timeout.is_none()
+                        && on_pool_thread()
+                        && let Some(_steal_guard) = StealDepthGuard::try_enter()
+                    {
+                        let maybe_cancel = cancel
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        if let Some(c) = maybe_cancel {
+                            let _ran = c.try_run_self();
+                        }
+                    }
+                    match wait_future_with_stealing(rx, timeout, Some(&shared)) {
+                        WaitOutcome::TimedOut => Err(JobError::Timeout),
+                        WaitOutcome::Completed(res) => {
+                            map_blocking_join(self.name, &explicit_abort, &slot, res)
+                        }
+                    }
+                }
             },
         }
     }
@@ -358,6 +402,16 @@ impl<R> Job<R> {
             match handle {
                 JobHandle::Async(jh) => jh.abort(),
                 JobHandle::Blocking { cancel, .. } => cancel.cancel_if_unstarted(),
+                JobHandle::Cpu { cancel, abort, .. } => {
+                    abort.abort();
+                    let maybe_cancel = cancel
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if let Some(c) = maybe_cancel {
+                        c.cancel_if_unstarted();
+                    }
+                }
             }
         }
     }
@@ -414,12 +468,14 @@ impl<R> Future for JobFuture<R> {
                         Poll::Ready(map_async_join(name, explicit_abort, slot, res))
                     }
                 },
-                JobHandle::Blocking { rx, .. } => match Pin::new(rx).poll(cx) {
-                    Poll::Pending => Poll::Pending,
-                    Poll::Ready(res) => {
-                        Poll::Ready(map_blocking_join(name, explicit_abort, slot, res))
+                JobHandle::Blocking { rx, .. } | JobHandle::Cpu { rx, .. } => {
+                    match Pin::new(rx).poll(cx) {
+                        Poll::Pending => Poll::Pending,
+                        Poll::Ready(res) => {
+                            Poll::Ready(map_blocking_join(name, explicit_abort, slot, res))
+                        }
                     }
-                },
+                }
             },
         }
     }
