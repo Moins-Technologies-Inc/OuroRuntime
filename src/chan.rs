@@ -15,8 +15,9 @@ use tokio::sync::{mpsc, oneshot as tokio_oneshot};
 
 use crate::error::Trace;
 pub use crate::errors::RecvError;
+use crate::exec_state;
 use crate::job::{WaitOutcome, wait_future_with_stealing};
-use crate::tls::{RuntimeLogGuard, on_async_worker};
+use crate::tls::{RuntimeLogGuard, on_async_worker, on_pool_thread};
 
 /// Error returned by [`Sender::try_send`].
 #[derive(Debug, PartialEq, Eq)]
@@ -189,7 +190,12 @@ impl<T> Receiver<T> {
             }
             return Err(RecvError::Reentrant { trace });
         }
-        match wait_future_with_stealing(poll_fn(|cx| self.poll_recv(cx)), None, None) {
+        let shared = if on_pool_thread() {
+            exec_state::active_exec_shared()
+        } else {
+            None
+        };
+        match wait_future_with_stealing(poll_fn(|cx| self.poll_recv(cx)), None, shared.as_deref()) {
             WaitOutcome::Completed(opt) => Ok(opt),
             WaitOutcome::TimedOut => Err(RecvError::Timeout),
         }
@@ -248,7 +254,12 @@ impl<T> OneshotReceiver<T> {
             }
             return Err(RecvError::Reentrant { trace });
         }
-        match wait_future_with_stealing(Pin::new(&mut self.inner), None, None) {
+        let shared = if on_pool_thread() {
+            exec_state::active_exec_shared()
+        } else {
+            None
+        };
+        match wait_future_with_stealing(Pin::new(&mut self.inner), None, shared.as_deref()) {
             WaitOutcome::Completed(Ok(val)) => Ok(val),
             WaitOutcome::Completed(Err(_)) => Err(RecvError::Closed),
             WaitOutcome::TimedOut => Err(RecvError::Timeout),

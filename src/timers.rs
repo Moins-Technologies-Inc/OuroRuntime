@@ -7,6 +7,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_core::Stream;
@@ -72,6 +73,7 @@ impl Stream for Interval {
 #[must_use = "dropping a Timer cancels it before it can fire"]
 pub struct Timer {
     handle: Option<JoinHandle<()>>,
+    fired: Arc<AtomicBool>,
     name: &'static str,
 }
 
@@ -84,7 +86,9 @@ impl Timer {
     fn cancel_inner(&mut self) {
         if let Some(handle) = self.handle.take() {
             handle.abort();
-            if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
+            if !self.fired.load(Ordering::Acquire)
+                && let Some(_log_guard) = RuntimeLogGuard::try_enter()
+            {
                 tracing::debug!(timer = self.name, "timer cancelled");
             }
         }
@@ -229,14 +233,20 @@ impl Exec {
         delay: Duration,
         f: impl FnOnce() + Send + 'static,
     ) -> Timer {
+        let fired = Arc::new(AtomicBool::new(false));
         let Some(permit) = AdmissionPermit::try_acquire(&self.inner.shared) else {
-            return Timer { handle: None, name };
+            return Timer {
+                handle: None,
+                fired,
+                name,
+            };
         };
         let after_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
         if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
             tracing::debug!(timer = name, after_ms, "timer armed");
         }
         let shared = Arc::clone(&self.inner.shared);
+        let fired_task = Arc::clone(&fired);
         let handle = self.inner.handle.spawn(async move {
             let _permit = permit;
             if Instant::now().checked_add(delay).is_some() {
@@ -245,6 +255,7 @@ impl Exec {
                 core::future::pending::<()>().await;
             }
             run_with_poll_guard(name, &shared, true, async move {
+                fired_task.store(true, Ordering::Release);
                 if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
                     tracing::debug!(timer = name, "timer fired");
                 }
@@ -254,6 +265,7 @@ impl Exec {
         });
         Timer {
             handle: Some(handle),
+            fired,
             name,
         }
     }

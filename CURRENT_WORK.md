@@ -1,5 +1,5 @@
 # OuroRuntime: current work
 
-- Stream: `runtime-slice1a` (`feature/2-runtime-slice1a`, issue `#2`)
-- Scope: CORE-010 rev 6.6 Slice 1a (core runtime: tracing setup, `Exec`, `Job`, R10, error discipline, lock & re-entry discipline)
-- Status: in progress
+- Stream: `runtime-slice2` (`feature/3-runtime-slice2`, issue `#3`)
+- Scope: CORE-010 rev 6.6 Slice 2 (timers, channels, Linux `watch_fd`, dedicated threads, `cpu`/`cpu_map`)
+- Status: in progress (Round 1 review fixes)

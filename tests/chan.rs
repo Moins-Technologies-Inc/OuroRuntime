@@ -4,7 +4,10 @@ use core::num::NonZeroUsize;
 use std::time::Duration;
 
 use ouro_runtime::chan::{self, TryRecvError, TrySendError};
-use ouro_runtime::{AppInfo, AppKind, RecvError, exec, init};
+use std::sync::{Arc, Barrier, mpsc};
+use std::time::Instant;
+
+use ouro_runtime::{AppInfo, AppKind, LogConfig, RecvError, RuntimeConfig, exec, init};
 
 #[test]
 fn chan_bounded_unbounded_oneshot_and_r10() {
@@ -14,6 +17,10 @@ fn chan_bounded_unbounded_oneshot_and_r10() {
         kind: AppKind::Test,
     })
     .expect("init");
+    let mut rt_cfg = RuntimeConfig::default();
+    rt_cfg.set_blocking_max(4);
+    rt.apply(&LogConfig::default(), &rt_cfg)
+        .expect("apply blocking_max=4");
     let ex = exec().expect("exec");
 
     // 1. Bounded channel: try_send returns Full without blocking.
@@ -108,6 +115,68 @@ fn chan_bounded_unbounded_oneshot_and_r10() {
     etx.try_send(4).expect("send 4");
     let enter_val = ex.enter(|| erx.recv_blocking().expect("enter recv"));
     assert_eq!(enter_val, Some(4));
+
+    // 6. B1 regression: saturate all blocking_max = 4 pool threads in Receiver::recv_blocking
+    //    and OneshotReceiver::recv_blocking fed by inner Exec::blocking / Exec::cpu jobs (< 1s).
+    {
+        let (done_tx, done_rx) = mpsc::channel();
+        let ex_b1 = ex.clone();
+        std::thread::spawn(move || {
+            let entered = Arc::new(Barrier::new(4));
+            let mut outer = Vec::with_capacity(4);
+            for i in 0..4usize {
+                let b = Arc::clone(&entered);
+                let ex_c = ex_b1.clone();
+                outer.push(ex_b1.blocking("b1-outer-recv", move || {
+                    b.wait();
+                    if i % 2 == 0 {
+                        let (tx, mut rx) = chan::bounded::<usize>(NonZeroUsize::MIN);
+                        let producer = if i == 0 {
+                            ex_c.blocking("b1-inner-blocking", move || {
+                                tx.try_send(i + 10).expect("send bounded");
+                            })
+                        } else {
+                            ex_c.cpu("b1-inner-cpu", move || {
+                                tx.try_send(i + 10).expect("send bounded");
+                            })
+                        };
+                        let val = rx.recv_blocking().expect("recv_blocking").expect("some");
+                        producer.wait().expect("producer");
+                        val
+                    } else {
+                        let (tx, rx) = chan::oneshot::<usize>();
+                        let producer = if i == 1 {
+                            ex_c.blocking("b1-inner-oneshot-blocking", move || {
+                                tx.send(i + 10).expect("send oneshot");
+                            })
+                        } else {
+                            ex_c.cpu("b1-inner-oneshot-cpu", move || {
+                                tx.send(i + 10).expect("send oneshot");
+                            })
+                        };
+                        let val = rx.recv_blocking().expect("oneshot recv_blocking");
+                        producer.wait().expect("producer");
+                        val
+                    }
+                }));
+            }
+            let mut sum = 0usize;
+            for j in outer {
+                sum += j.wait().expect("b1 outer wait");
+            }
+            let _sent = done_tx.send(sum);
+        });
+        let t0 = Instant::now();
+        let sum = done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("B1: pool-thread recv_blocking deadlocked (> 1s)");
+        assert_eq!(sum, 10 + 11 + 12 + 13);
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "B1 took too long: {:?}",
+            t0.elapsed()
+        );
+    }
 
     let report = rt.shutdown();
     assert!(!report.timed_out);

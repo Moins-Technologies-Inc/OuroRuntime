@@ -2,6 +2,7 @@
 
 #![cfg(target_os = "linux")]
 
+use core::future::Future;
 use core::pin::Pin;
 use std::fs::File;
 use std::io::Write;
@@ -130,6 +131,39 @@ fn watch_fd_hermetic_pipe_inotify_pidfd_and_regular_file_error() {
         .expect("wait_blocking ok");
     assert!(block_ready.is_readable());
 
+    // 1b. M3: Edge-triggered partial read — write 2 bytes, ready().await, read 1 byte,
+    //     next ex.run(watch.ready(), 25ms) must return Err(RunError::Timeout).
+    let (prfd, pwfd) = pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC).expect("partial pipe");
+    let pwatch = ex
+        .watch_fd("test-pipe-partial", prfd, Interest::READABLE)
+        .expect("watch_fd partial");
+    let mut pwriter = File::from(pwfd);
+    pwriter.write_all(b"ab").expect("write 2 bytes");
+    let pwatch = ex
+        .run(
+            async move {
+                let r = pwatch.ready().await?;
+                assert!(r.is_readable());
+                let mut one = [0u8; 1];
+                assert_eq!(
+                    rustix::io::read(pwatch.get_ref(), &mut one).expect("read 1"),
+                    1
+                );
+                Ok::<_, RunError>(pwatch)
+            },
+            Duration::from_secs(2),
+        )
+        .expect("run partial 1")
+        .expect("ready partial 1");
+    let pwatch_res = ex.run(
+        async move { pwatch.ready().await },
+        Duration::from_millis(25),
+    );
+    assert!(
+        matches!(pwatch_res, Err(RunError::Timeout)),
+        "edge-triggered partial read must time out without re-arming readiness, got {pwatch_res:?}"
+    );
+
     // 2. Inotify on a temp dir.
     let tmp = make_temp_dir("inotify");
     let ino_fd = inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)
@@ -175,10 +209,124 @@ fn watch_fd_hermetic_pipe_inotify_pidfd_and_regular_file_error() {
         "regular file watch_fd must return RunError::Io"
     );
 
+    // 5. M2: Mid-shutdown and post-shutdown ready(), stream(), wait_blocking(), and watch_fd()
+    //    must return Err(RunError::ShuttingDown).
+    let (srfd1, _swfd1) = pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC).expect("shut pipe 1");
+    let swatch_mid_ready = ex
+        .watch_fd("shut-mid-ready", srfd1, Interest::READABLE)
+        .expect("watch_fd mid ready");
+    let (srfd2, _swfd2) = pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC).expect("shut pipe 2");
+    let swatch_mid_block = ex
+        .watch_fd("shut-mid-block", srfd2, Interest::READABLE)
+        .expect("watch_fd mid block");
+    let (srfd3, _swfd3) = pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC).expect("shut pipe 3");
+    let swatch_post = ex
+        .watch_fd("shut-post", srfd3, Interest::READABLE)
+        .expect("watch_fd post");
+
+    let (srfd_s, _swfd_s) =
+        pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC).expect("shut pipe stream");
+    let swatch_mid_stream = ex
+        .watch_fd("shut-mid-stream", srfd_s, Interest::READABLE)
+        .expect("watch_fd mid stream");
+
+    let (mid_ready_tx, mid_ready_rx) = std::sync::mpsc::channel();
+    let ex_bol1 = ex.clone();
+    let mid_ready_thread = std::thread::spawn(move || {
+        let res = ex_bol1.block_on_local(async move { swatch_mid_ready.ready().await });
+        drop(mid_ready_tx.send(res));
+    });
+    let (mid_stream_tx, mid_stream_rx) = std::sync::mpsc::channel();
+    let ex_bol2 = ex.clone();
+    let mid_stream_thread = std::thread::spawn(move || {
+        let mut st = swatch_mid_stream.stream();
+        let res = ex_bol2.block_on_local(async move {
+            core::future::poll_fn(|cx| Pin::new(&mut st).poll_next(cx)).await
+        });
+        drop(mid_stream_tx.send(res));
+    });
+    let (mid_block_tx, mid_block_rx) = std::sync::mpsc::channel();
+    let mid_block_thread = std::thread::spawn(move || {
+        let res = swatch_mid_block.wait_blocking();
+        drop(mid_block_tx.send(res));
+    });
+    std::thread::sleep(Duration::from_millis(20));
+
+    // Racing watch_fd() during shutdown: every call either succeeds before shutdown or returns ShuttingDown.
+    let ex_race = ex.clone();
+    let race_thread = std::thread::spawn(move || {
+        for _ in 0..32 {
+            let (r, _w) = pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC).expect("race pipe");
+            match ex_race.watch_fd("race-shut", r, Interest::READABLE) {
+                Ok(_w) => {}
+                Err(RunError::ShuttingDown) => return,
+                Err(other) => {
+                    panic!("racing watch_fd must return Ok or ShuttingDown, got {other:?}")
+                }
+            }
+            std::thread::yield_now();
+        }
+    });
+
     drop(std::fs::remove_dir_all(&tmp));
     let report = rt.shutdown();
     assert!(!report.timed_out);
     assert_eq!(report.live_jobs, 0);
+
+    race_thread.join().expect("race_thread join");
+    mid_ready_thread.join().expect("mid_ready_thread join");
+    let mid_ready_res = mid_ready_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("mid-shutdown ready must complete");
+    mid_stream_thread.join().expect("mid_stream_thread join");
+    let mid_stream_res = mid_stream_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("mid-shutdown stream must complete");
+    assert!(
+        matches!(mid_stream_res, Some(Err(RunError::ShuttingDown))),
+        "mid-shutdown stream() must yield Err(RunError::ShuttingDown), got {mid_stream_res:?}"
+    );
+    assert!(
+        matches!(mid_ready_res, Err(RunError::ShuttingDown)),
+        "mid-shutdown ready() must return RunError::ShuttingDown, got {mid_ready_res:?}"
+    );
+    mid_block_thread.join().expect("mid_block_thread join");
+    let mid_block_res = mid_block_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("mid-shutdown wait_blocking must complete");
+    assert!(
+        matches!(mid_block_res, Err(RunError::ShuttingDown)),
+        "mid-shutdown wait_blocking() must return RunError::ShuttingDown, got {mid_block_res:?}"
+    );
+
+    // Post-shutdown wait_blocking(), ready() (polled via dummy waker / stream()), and watch_fd().
+    let post_wb = swatch_post.wait_blocking();
+    assert!(
+        matches!(post_wb, Err(RunError::ShuttingDown)),
+        "post-shutdown wait_blocking() must return RunError::ShuttingDown, got {post_wb:?}"
+    );
+    let mut post_stream = swatch_post.stream();
+    let post_stream_item = {
+        let mut fut = Box::pin(core::future::poll_fn(|cx| {
+            Pin::new(&mut post_stream).poll_next(cx)
+        }));
+        let waker = std::task::Waker::noop();
+        let mut cx = core::task::Context::from_waker(waker);
+        fut.as_mut().poll(&mut cx)
+    };
+    assert!(
+        matches!(
+            post_stream_item,
+            core::task::Poll::Ready(Some(Err(RunError::ShuttingDown)))
+        ),
+        "post-shutdown stream() must yield Err(RunError::ShuttingDown), got {post_stream_item:?}"
+    );
+    let (srfd4, _swfd4) = pipe_with(PipeFlags::NONBLOCK | PipeFlags::CLOEXEC).expect("shut pipe 4");
+    let post_watch = ex.watch_fd("shut-after", srfd4, Interest::READABLE);
+    assert!(
+        matches!(post_watch, Err(RunError::ShuttingDown)),
+        "post-shutdown watch_fd() must return RunError::ShuttingDown"
+    );
 }
 
 #[test]

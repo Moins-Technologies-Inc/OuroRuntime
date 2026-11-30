@@ -156,21 +156,62 @@ impl Drop for ActiveWorkerGuard<'_> {
     }
 }
 
+/// RAII worker-slot reservation capping `BlockingQueue` workers at `blocking_max` (`M1`).
+pub(crate) struct ReservedWorkerToken {
+    queue: Arc<BlockingQueue>,
+    armed: bool,
+}
+
+impl ReservedWorkerToken {
+    /// Run inside a `spawn_blocking` worker: track `active_workers`, drain queued tasks,
+    /// and release the reservation with a Dekker re-check against `blocking_queued`.
+    pub(crate) fn run_worker_drain(mut self) {
+        let _active_guard = ActiveWorkerGuard::enter(&self.queue);
+        loop {
+            while self.queue.try_run_one() {}
+            self.armed = false;
+            self.queue.reserved_workers.fetch_sub(1, Ordering::SeqCst);
+            if self.queue.blocking_queued.load(Ordering::SeqCst) > 0
+                && self.queue.try_reserve_slot()
+            {
+                self.armed = true;
+                continue;
+            }
+            return;
+        }
+    }
+}
+
+impl Drop for ReservedWorkerToken {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.queue.reserved_workers.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Shared FIFO queue of unstarted blocking jobs, paired with parked pool-thread waiters.
 pub(crate) struct BlockingQueue {
     queue: Mutex<QueueState>,
     pool_waiters: Mutex<Vec<(u64, Thread)>>,
     next_waiter_id: AtomicU64,
     active_workers: AtomicUsize,
+    reserved_workers: AtomicUsize,
     pool_threads: Arc<AtomicUsize>,
     pub(crate) blocking_queued: AtomicUsize,
     blocking_max: usize,
+    pool_cap: usize,
     start_instant: Instant,
     last_saturation_warn_ms: AtomicU64,
 }
 
 impl BlockingQueue {
-    pub(crate) fn new(blocking_max: usize, pool_threads: Arc<AtomicUsize>) -> Self {
+    pub(crate) fn new(
+        blocking_max: usize,
+        pool_cap: usize,
+        pool_threads: Arc<AtomicUsize>,
+    ) -> Self {
         Self {
             queue: Mutex::new(QueueState {
                 closed: false,
@@ -179,17 +220,19 @@ impl BlockingQueue {
             pool_waiters: Mutex::new(Vec::new()),
             next_waiter_id: AtomicU64::new(1),
             active_workers: AtomicUsize::new(0),
+            reserved_workers: AtomicUsize::new(0),
             pool_threads,
             blocking_queued: AtomicUsize::new(0),
             blocking_max: blocking_max.max(1),
+            pool_cap: pool_cap.max(blocking_max.max(1)),
             start_instant: Instant::now(),
             last_saturation_warn_ms: AtomicU64::new(0),
         }
     }
 
-    /// Returns `true` when live blocking-pool OS threads have reached `blocking_max`.
+    /// Returns `true` when live blocking-pool OS threads have reached the Tokio `max_blocking_threads` cap.
     pub(crate) fn pool_at_cap(&self) -> bool {
-        self.pool_threads.load(Ordering::SeqCst) >= self.blocking_max
+        self.pool_threads.load(Ordering::SeqCst) >= self.pool_cap
     }
 
     /// Returns `true` when active blocking-pool workers have reached `blocking_max`, OR when
@@ -288,10 +331,24 @@ impl BlockingQueue {
         })
     }
 
-    /// Run inside a `spawn_blocking` worker: track `active_workers` and drain queued tasks.
-    pub(crate) fn run_worker_drain(&self) {
-        let _active_guard = ActiveWorkerGuard::enter(self);
-        while self.try_run_one() {}
+    fn try_reserve_slot(&self) -> bool {
+        self.reserved_workers
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                (cur < self.blocking_max).then_some(cur + 1)
+            })
+            .is_ok()
+    }
+
+    /// Reserve one of the `blocking_max` `BlockingQueue` worker slots before calling `spawn_blocking`.
+    pub(crate) fn try_reserve_worker(self: &Arc<Self>) -> Option<ReservedWorkerToken> {
+        if self.try_reserve_slot() {
+            Some(ReservedWorkerToken {
+                queue: Arc::clone(self),
+                armed: true,
+            })
+        } else {
+            None
+        }
     }
 
     /// Pop and execute one unstarted blocking job if available.
@@ -419,7 +476,7 @@ mod tests {
 
     #[test]
     fn enqueue_after_cancel_unstarted_drops_work_immediately() {
-        let q = Arc::new(BlockingQueue::new(4, Arc::new(AtomicUsize::new(0))));
+        let q = Arc::new(BlockingQueue::new(4, 5, Arc::new(AtomicUsize::new(0))));
         q.cancel_unstarted();
 
         let dropped = Arc::new(AtomicBool::new(false));
@@ -444,7 +501,7 @@ mod tests {
 
     #[test]
     fn pool_waiter_guard_removes_self_on_drop() {
-        let q = BlockingQueue::new(4, Arc::new(AtomicUsize::new(0)));
+        let q = BlockingQueue::new(4, 5, Arc::new(AtomicUsize::new(0)));
         {
             let _g1 = q.register_pool_waiter(std::thread::current());
             let _g2 = q.register_pool_waiter(std::thread::current());

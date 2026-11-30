@@ -11,6 +11,7 @@ mod blocking_pool;
 pub mod chan;
 mod config;
 mod cpu;
+mod cpu_queue;
 mod dedicated;
 pub mod error;
 mod errors;

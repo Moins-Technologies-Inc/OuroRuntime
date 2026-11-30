@@ -1,19 +1,21 @@
 //! CPU-bound jobs (`Exec::cpu` and `Exec::cpu_map`; CORE-010 §1 / rule I6).
 //!
-//! Jobs run on the elastic blocking pool gated by the CPU-ceiling `tokio::sync::Semaphore`
-//! (ceiling = 1 when `multicore` is off or `runtime.multicore = false`).
+//! Jobs enqueue synchronously into [`crate::cpu_queue::CpuQueue`] and run on the elastic blocking
+//! pool gated by the CPU-ceiling `tokio::sync::Semaphore` (ceiling = 1 when `multicore` is off or
+//! `runtime.multicore = false`).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 
 use tokio::sync::oneshot;
 
-use crate::blocking_pool::{BlockingCancelHandle, BlockingOutcome};
+use crate::blocking_pool::BlockingOutcome;
+use crate::cpu_queue::CpuCancelHandle;
 use crate::exec::Exec;
 use crate::exec_shared::{AdmissionPermit, ExecShared};
 use crate::job::{Job, ReportSlot};
-use crate::tls::{PoolThreadGuard, RuntimeLogGuard};
+use crate::tls::{CpuJobGuard, PoolThreadGuard, RuntimeLogGuard};
 
 /// Compute the chunk count for `cpu_map` given input length, CPU ceiling, and `parallel_min_items`.
 pub(crate) fn compute_chunks(len: usize, ceiling: usize, parallel_min_items: u32) -> usize {
@@ -69,7 +71,95 @@ impl Drop for CpuPermitGuard {
     }
 }
 
+/// Drop guard cancelling any still-unstarted `cpu_map` chunks on abort or early panic exit (`M1`).
+struct CancelChunksOnDrop {
+    cancels: Vec<Arc<CpuCancelHandle>>,
+}
+
+impl Drop for CancelChunksOnDrop {
+    fn drop(&mut self) {
+        for cancel in &self.cancels {
+            cancel.cancel_if_unstarted();
+        }
+    }
+}
+
 impl Exec {
+    fn cpu_with_cancel<R: Send + 'static>(
+        &self,
+        name: &'static str,
+        f: impl FnOnce() -> R + Send + 'static,
+    ) -> (Job<R>, Option<Arc<CpuCancelHandle>>) {
+        let Some(permit) = AdmissionPermit::try_acquire(&self.inner.shared) else {
+            return (Job::shutting_down(name), None);
+        };
+        let shared = Arc::clone(&self.inner.shared);
+        let slot = ReportSlot::new();
+        let slot_task = Arc::clone(&slot);
+        let (tx, rx) = oneshot::channel();
+        let shared_work = Arc::clone(&shared);
+
+        // Enqueue synchronously before returning `Job` so `Job::abort()` cancels immediately (`M1`)
+        // and nested `Exec::cpu` on `IN_CPU_JOB` threads can steal without self-deadlock (`B2`).
+        let cancel = shared.cpu_queue.enqueue(Box::new(move || {
+            let _permit = permit;
+            let _pool_guard = PoolThreadGuard::enter();
+            let _cpu_job_guard = CpuJobGuard::enter();
+            let _perf_span = crate::perf_span!("cpu.job", job = name).entered();
+            match catch_unwind(AssertUnwindSafe(f)) {
+                Ok(val) => {
+                    slot_task.deliver(val);
+                    if let Err(outcome) = tx.send(BlockingOutcome::Completed)
+                        && let Some(_log_guard) = RuntimeLogGuard::try_enter()
+                    {
+                        tracing::trace!(job = name, ?outcome, "cpu job receiver detached");
+                    }
+                }
+                Err(_) => {
+                    shared_work.tasks_panicked.fetch_add(1, Ordering::AcqRel);
+                    if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
+                        tracing::error!(job = name, kind = "cpu", reason = "panic", "job panicked");
+                    }
+                    if let Err(outcome) = tx.send(BlockingOutcome::Panicked)
+                        && let Some(_log_guard) = RuntimeLogGuard::try_enter()
+                    {
+                        tracing::trace!(job = name, ?outcome, "cpu job receiver detached");
+                    }
+                }
+            }
+        }));
+
+        let shared_driver = Arc::clone(&shared);
+        let handle_driver = self.inner.handle.clone();
+        drop(self.inner.handle.spawn(async move {
+            if shared_driver.cpu_queue.cpu_queued.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            let Ok(cpu_permit) = Arc::clone(&shared_driver.cpu_semaphore)
+                .acquire_owned()
+                .await
+            else {
+                return;
+            };
+            if shared_driver.cpu_queue.cpu_queued.load(Ordering::SeqCst) == 0 {
+                drop(cpu_permit);
+                return;
+            }
+            let cpu_guard = CpuPermitGuard::new(cpu_permit, Arc::clone(&shared_driver));
+            let shared_worker = Arc::clone(&shared_driver);
+            drop(handle_driver.spawn_blocking(move || {
+                let _cpu_guard = cpu_guard;
+                shared_worker.cpu_queue.run_worker_drain();
+            }));
+        }));
+
+        let cancel_clone = Arc::clone(&cancel);
+        (
+            Job::from_cpu(name, rx, cancel, slot, shared),
+            Some(cancel_clone),
+        )
+    }
+
     /// Run a CPU-heavy closure on the elastic blocking pool, gated by the CPU-ceiling semaphore.
     ///
     /// `on_async_worker()` is guaranteed `false` at the start of `f`.
@@ -88,76 +178,7 @@ impl Exec {
         name: &'static str,
         f: impl FnOnce() -> R + Send + 'static,
     ) -> Job<R> {
-        let Some(permit) = AdmissionPermit::try_acquire(&self.inner.shared) else {
-            return Job::shutting_down(name);
-        };
-        let shared = Arc::clone(&self.inner.shared);
-        let slot = ReportSlot::new();
-        let slot_task = Arc::clone(&slot);
-        let (tx, rx) = oneshot::channel();
-        let cancel_slot: Arc<Mutex<Option<Arc<BlockingCancelHandle>>>> = Arc::new(Mutex::new(None));
-        let cancel_slot_task = Arc::clone(&cancel_slot);
-        let handle_for_task = self.inner.handle.clone();
-        let shared_for_task = Arc::clone(&shared);
-
-        let jh = self.inner.handle.spawn(async move {
-            let Ok(cpu_permit) = Arc::clone(&shared_for_task.cpu_semaphore)
-                .acquire_owned()
-                .await
-            else {
-                // Semaphore closed during shutdown; drop admission permit & tx so Job sees ShuttingDown.
-                drop(permit);
-                drop(tx);
-                return;
-            };
-            let cpu_guard = CpuPermitGuard::new(cpu_permit, Arc::clone(&shared_for_task));
-            let shared_work = Arc::clone(&shared_for_task);
-            let cancel = shared_for_task.blocking_queue.enqueue(Box::new(move || {
-                let _permit = permit;
-                let _cpu_guard = cpu_guard;
-                let _pool_guard = PoolThreadGuard::enter();
-                match catch_unwind(AssertUnwindSafe(f)) {
-                    Ok(val) => {
-                        slot_task.deliver(val);
-                        if let Err(outcome) = tx.send(BlockingOutcome::Completed)
-                            && let Some(_log_guard) = RuntimeLogGuard::try_enter()
-                        {
-                            tracing::trace!(job = name, ?outcome, "cpu job receiver detached");
-                        }
-                    }
-                    Err(_) => {
-                        shared_work.tasks_panicked.fetch_add(1, Ordering::AcqRel);
-                        if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
-                            tracing::error!(
-                                job = name,
-                                kind = "cpu",
-                                reason = "panic",
-                                "job panicked"
-                            );
-                        }
-                        if let Err(outcome) = tx.send(BlockingOutcome::Panicked)
-                            && let Some(_log_guard) = RuntimeLogGuard::try_enter()
-                        {
-                            tracing::trace!(job = name, ?outcome, "cpu job receiver detached");
-                        }
-                    }
-                }
-            }));
-
-            {
-                let mut guard = cancel_slot_task
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                *guard = Some(cancel);
-            }
-
-            let shared_worker = Arc::clone(&shared_for_task);
-            drop(handle_for_task.spawn_blocking(move || {
-                shared_worker.blocking_queue.run_worker_drain();
-            }));
-        });
-
-        Job::from_cpu(name, rx, cancel_slot, jh.abort_handle(), slot, shared)
+        self.cpu_with_cancel(name, f).0
     }
 
     /// Order-preserving data-parallel map over `items` gated by the CPU ceiling and
@@ -189,6 +210,8 @@ impl Exec {
         let min_items = self.inner.shared.parallel_min_items.load(Ordering::Acquire);
         let chunks = compute_chunks(len, ceiling, min_items);
         let parallel = chunks > 1;
+        let _dispatch_span =
+            crate::perf_span!("cpu.map", job = name, items = len, chunks, parallel).entered();
 
         if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
             tracing::debug!(
@@ -210,21 +233,29 @@ impl Exec {
         let pieces = split_chunks(items, chunks);
         let f_arc = Arc::new(f);
         let mut chunk_jobs = Vec::with_capacity(pieces.len());
+        let mut chunk_cancels = Vec::with_capacity(pieces.len());
         for piece in pieces {
             let f_clone = Arc::clone(&f_arc);
-            chunk_jobs.push(self.cpu(name, move || {
+            let (job, maybe_cancel) = self.cpu_with_cancel(name, move || {
                 piece.into_iter().map(|x| f_clone(x)).collect::<Vec<R>>()
-            }));
+            });
+            chunk_jobs.push(job);
+            if let Some(cancel) = maybe_cancel {
+                chunk_cancels.push(cancel);
+            }
         }
 
         let shared = Arc::clone(&self.inner.shared);
         let slot = ReportSlot::new();
         let slot_task = Arc::clone(&slot);
         let (tx, rx) = oneshot::channel();
-        let cancel_slot: Arc<Mutex<Option<Arc<BlockingCancelHandle>>>> = Arc::new(Mutex::new(None));
+        let drop_cancels = chunk_cancels.clone();
 
         let jh = self.inner.handle.spawn(async move {
             let _permit = permit;
+            let _cancel_guard = CancelChunksOnDrop {
+                cancels: drop_cancels,
+            };
             let mut out = Vec::with_capacity(len);
             for job in chunk_jobs {
                 match job.await {
@@ -251,7 +282,7 @@ impl Exec {
             }
         });
 
-        Job::from_cpu(name, rx, cancel_slot, jh.abort_handle(), slot, shared)
+        Job::from_cpu_map(name, rx, chunk_cancels, jh.abort_handle(), slot, shared)
     }
 }
 

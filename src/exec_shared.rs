@@ -11,11 +11,17 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, watch};
 
 use crate::blocking_pool::BlockingQueue;
 use crate::config::RuntimeConfig;
+use crate::cpu_queue::CpuQueue;
 use crate::exec::{ThreadBudget, ThreadInfo};
 use crate::runtime::ShutdownReport;
 use crate::tls::{self, RuntimeLogGuard};
 
 pub(crate) const SEMAPHORE_CAP: usize = Semaphore::MAX_PERMITS;
+
+struct DedicatedRegistry {
+    closed: bool,
+    threads: Vec<(u64, ThreadInfo)>,
+}
 
 pub(crate) struct ExecShared {
     pub(crate) bol_admission: Arc<Semaphore>,
@@ -25,6 +31,7 @@ pub(crate) struct ExecShared {
     pub(crate) bol_drained_tx: watch::Sender<bool>,
     pub(crate) ouro_async_info: ThreadInfo,
     pub(crate) blocking_queue: Arc<BlockingQueue>,
+    pub(crate) cpu_queue: Arc<CpuQueue>,
     pub(crate) parallel_min_items: AtomicU32,
     pub(crate) shutdown_timeout_ms: AtomicU64,
     pub(crate) serial_restarts: AtomicU8,
@@ -42,7 +49,7 @@ pub(crate) struct ExecShared {
     pub(crate) cpu_permits_used: AtomicUsize,
     pub(crate) fd_watches: AtomicUsize,
     dedicated_next_id: AtomicU64,
-    dedicated_threads: Mutex<Vec<(u64, ThreadInfo)>>,
+    dedicated_threads: Mutex<DedicatedRegistry>,
 }
 
 impl ExecShared {
@@ -62,8 +69,10 @@ impl ExecShared {
             },
             blocking_queue: Arc::new(BlockingQueue::new(
                 usize::from(*cfg.blocking_max()),
+                usize::from(*cfg.blocking_max()).saturating_add(1),
                 Arc::clone(&pool_threads),
             )),
+            cpu_queue: Arc::new(CpuQueue::new()),
             parallel_min_items: AtomicU32::new(*cfg.parallel_min_items()),
             shutdown_timeout_ms: AtomicU64::new(u64::from(*cfg.shutdown_timeout_ms())),
             serial_restarts: AtomicU8::new(*cfg.serial_restarts()),
@@ -81,7 +90,10 @@ impl ExecShared {
             cpu_permits_used: AtomicUsize::new(0),
             fd_watches: AtomicUsize::new(0),
             dedicated_next_id: AtomicU64::new(1),
-            dedicated_threads: Mutex::new(Vec::new()),
+            dedicated_threads: Mutex::new(DedicatedRegistry {
+                closed: false,
+                threads: Vec::new(),
+            }),
         };
         (shared, shutdown_rx, bol_drained_rx)
     }
@@ -90,6 +102,13 @@ impl ExecShared {
         self.bol_admission.close();
         self.admission.close();
         self.cpu_semaphore.close();
+        {
+            let mut guard = self
+                .dedicated_threads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.closed = true;
+        }
         let _prev = self.shutdown_tx.send_replace(true);
         if self.bol_admission.available_permits() == SEMAPHORE_CAP {
             let _prev = self.bol_drained_tx.send_replace(true);
@@ -99,14 +118,17 @@ impl ExecShared {
         }
     }
 
-    pub(crate) fn register_dedicated(&self, info: ThreadInfo) -> u64 {
-        let id = self.dedicated_next_id.fetch_add(1, Ordering::Relaxed);
+    pub(crate) fn register_dedicated(&self, info: ThreadInfo) -> Option<u64> {
         let mut guard = self
             .dedicated_threads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.push((id, info));
-        id
+        if guard.closed {
+            return None;
+        }
+        let id = self.dedicated_next_id.fetch_add(1, Ordering::Relaxed);
+        guard.threads.push((id, info));
+        Some(id)
     }
 
     pub(crate) fn unregister_dedicated(&self, id: u64) {
@@ -114,7 +136,7 @@ impl ExecShared {
             .dedicated_threads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.retain(|(entry_id, _)| *entry_id != id);
+        guard.threads.retain(|(entry_id, _)| *entry_id != id);
     }
 
     pub(crate) fn dedicated_snapshot(&self) -> Vec<ThreadInfo> {
@@ -122,7 +144,7 @@ impl ExecShared {
             .dedicated_threads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.iter().map(|(_, info)| info.clone()).collect()
+        guard.threads.iter().map(|(_, info)| info.clone()).collect()
     }
 
     pub(crate) fn live_count(&self) -> usize {

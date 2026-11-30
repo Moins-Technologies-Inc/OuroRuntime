@@ -160,10 +160,11 @@ impl Exec {
             }
         }));
 
-        let shared_worker = Arc::clone(&shared);
-        drop(self.inner.handle.spawn_blocking(move || {
-            shared_worker.blocking_queue.run_worker_drain();
-        }));
+        if let Some(token) = shared.blocking_queue.try_reserve_worker() {
+            drop(self.inner.handle.spawn_blocking(move || {
+                token.run_worker_drain();
+            }));
+        }
 
         Job::from_blocking(name, rx, cancel, slot, shared)
     }

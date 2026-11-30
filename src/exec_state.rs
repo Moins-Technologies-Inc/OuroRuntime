@@ -117,6 +117,21 @@ impl Drop for PublishReportGuard {
     }
 }
 
+/// Return the active `ExecShared` when the process executor is running or shutting down.
+pub(crate) fn active_exec_shared() -> Option<Arc<ExecShared>> {
+    let s = slot();
+    let st = s
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match &*st {
+        ExecState::Running(inner) | ExecState::ShuttingDown(inner) => {
+            Some(Arc::clone(&inner.shared))
+        }
+        ExecState::NotBuilt | ExecState::Building { .. } | ExecState::ShutDown(_) => None,
+    }
+}
+
 /// Update hot runtime config on an already-running executor (if built).
 pub(crate) fn update_running_config(cfg: &RuntimeConfig) {
     let s = slot();
@@ -237,8 +252,11 @@ fn build_driver(cfg: &RuntimeConfig) -> Result<Arc<ExecInner>, ExecError> {
     let shared = Arc::new(shared);
     let shared_for_driver = Arc::clone(&shared);
 
-    // Strictly enforce `max_blocking_threads(blocking_max)` (B1).
+    // Reserve `cpu_ceiling_max` extra Tokio blocking threads alongside `blocking_max` (`M1`)
+    // while `BlockingQueue` caps its own worker concurrency at `blocking_max`.
     let blocking_max = usize::from(*cfg.blocking_max());
+    let cpu_ceiling_max = shared.cpu_ceiling.load(Ordering::Acquire).max(1);
+    let tokio_blocking_max = blocking_max.saturating_add(cpu_ceiling_max);
     let keepalive = Duration::from_millis(u64::from(*cfg.keepalive_ms()));
     let (ready_tx, ready_rx) =
         mpsc::sync_channel::<Result<tokio::runtime::Handle, std::io::Error>>(1);
@@ -256,7 +274,7 @@ fn build_driver(cfg: &RuntimeConfig) -> Result<Arc<ExecInner>, ExecError> {
             let rt_res = tokio::runtime::Builder::new_current_thread()
                 .enable_io()
                 .enable_time()
-                .max_blocking_threads(blocking_max)
+                .max_blocking_threads(tokio_blocking_max)
                 .thread_keep_alive(keepalive)
                 .thread_name_fn(move || {
                     let id = pool_counter.fetch_add(1, Ordering::Relaxed);
@@ -266,7 +284,7 @@ fn build_driver(cfg: &RuntimeConfig) -> Result<Arc<ExecInner>, ExecError> {
                     // Very first instruction before any tracing (E227 / CORE-010:62).
                     tls::mark_pool_thread();
                     let prev = shared_start.pool_threads.fetch_add(1, Ordering::SeqCst);
-                    if prev + 1 >= blocking_max
+                    if prev + 1 >= tokio_blocking_max
                         && shared_start
                             .blocking_queue
                             .blocking_queued
@@ -354,8 +372,9 @@ fn build_driver(cfg: &RuntimeConfig) -> Result<Arc<ExecInner>, ExecError> {
             };
             rt.shutdown_timeout(rem1);
 
-            // B2: cancel all unstarted queued blocking jobs so their permits drop and waiters wake.
+            // B2: cancel all unstarted queued blocking & CPU jobs so their permits drop and waiters wake.
             shared_for_driver.blocking_queue.cancel_unstarted();
+            shared_for_driver.cpu_queue.cancel_unstarted();
 
             // Phase 3: runtime-free leaf L6 condvar wait if budget remains and no bol_admission live
             let rem2 = if phase1_timed_out {

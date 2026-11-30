@@ -3,7 +3,7 @@
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
-use ouro_runtime::{AppInfo, AppKind, ExecError, ThreadInfo, exec, init};
+use ouro_runtime::{AppInfo, AppKind, ExecError, JobError, ThreadInfo, exec, init};
 
 #[test]
 fn dedicated_thread_registration_comm_r10_and_shutdown() {
@@ -81,17 +81,57 @@ fn dedicated_thread_registration_comm_r10_and_shutdown() {
     assert!(long_handle.name().len() <= 15);
     long_handle.join().expect("join long-name");
 
-    // Shutdown sets ctx.is_shutting_down() and refuses new dedicated threads.
+    // M3: Panicking dedicated thread yields JobError::Panicked and unregisters from Exec::threads().
+    let panic_handle = ex
+        .dedicated("panic-ded", |_ctx| {
+            panic!("intentional dedicated panic");
+        })
+        .expect("spawn panic dedicated");
+    let panic_res = panic_handle.join();
+    assert!(
+        matches!(
+            panic_res,
+            Err(JobError::Panicked {
+                name: "panic-ded",
+                ..
+            })
+        ),
+        "panicking dedicated thread must return JobError::Panicked, got {panic_res:?}"
+    );
+    assert!(
+        !ex.threads().iter().any(|t| t.name == "ouro-panic-ded"),
+        "panicked dedicated thread must be unregistered from Exec::threads()"
+    );
+
+    // M3: Calling Dedicated::join() on an async worker returns Err(JobError::Reentrant).
+    let reentrant_handle = ex
+        .dedicated("reent-ded", |_ctx| {})
+        .expect("spawn reentrant dedicated");
+    let reent_res = ex
+        .async_spawn("ded-join-r10", async move { reentrant_handle.join() })
+        .wait()
+        .expect("async job");
+    assert!(
+        matches!(reent_res, Err(JobError::Reentrant { .. })),
+        "Dedicated::join() on async worker must return JobError::Reentrant, got {reent_res:?}"
+    );
+
+    // Shutdown sets ctx.is_shutting_down(), wakes event-driven wait_shutdown(), and refuses new dedicated threads.
     let (tx, rx) = std::sync::mpsc::channel();
+    let obs_ready = Arc::new(Barrier::new(2));
+    let obs_ready_t = Arc::clone(&obs_ready);
     let shut_handle = ex
-        .dedicated("shut-obs", move |ctx| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while !ctx.is_shutting_down() && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+        .dedicated("shut-obs", move |mut ctx| {
+            assert!(
+                !ctx.wait_shutdown_timeout(Duration::from_millis(5)),
+                "wait_shutdown_timeout must return false before shutdown"
+            );
+            obs_ready_t.wait();
+            ctx.wait_shutdown();
             tx.send(ctx.is_shutting_down()).expect("send shutdown");
         })
         .expect("spawn shutdown observer");
+    obs_ready.wait();
 
     let report = rt.shutdown();
     assert!(!report.timed_out);

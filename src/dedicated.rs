@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
@@ -10,6 +10,7 @@ use crate::error::Trace;
 use crate::errors::{ExecError, JobError};
 use crate::exec::{Exec, ThreadInfo};
 use crate::exec_shared::ExecShared;
+use crate::job::{WaitOutcome, wait_future_with_stealing};
 use crate::tls::{PoolThreadGuard, RuntimeLogGuard, on_async_worker};
 
 /// Maximum Linux thread `comm` length (`TASK_COMM_LEN - 1`).
@@ -45,6 +46,44 @@ impl DedicatedCtx {
     #[must_use]
     pub fn is_shutting_down(&self) -> bool {
         *self.shutdown_rx.borrow()
+    }
+
+    /// Block the dedicated thread until [`crate::Runtime::shutdown`] begins (event-driven, zero polling).
+    pub fn wait_shutdown(&mut self) {
+        if *self.shutdown_rx.borrow() {
+            return;
+        }
+        let rx = &mut self.shutdown_rx;
+        let fut = Box::pin(async move {
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+        let _ = wait_future_with_stealing(fut, None, None);
+    }
+
+    /// Block until [`crate::Runtime::shutdown`] begins or `timeout` elapses.
+    ///
+    /// Returns `true` if shutdown began, or `false` if `timeout` elapsed first.
+    #[must_use]
+    pub fn wait_shutdown_timeout(&mut self, timeout: Duration) -> bool {
+        if *self.shutdown_rx.borrow() {
+            return true;
+        }
+        let rx = &mut self.shutdown_rx;
+        let fut = Box::pin(async move {
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+        matches!(
+            wait_future_with_stealing(fut, Some(timeout), None),
+            WaitOutcome::Completed(())
+        )
     }
 }
 
@@ -145,7 +184,9 @@ impl Exec {
             name: comm.clone(),
             role: "dedicated",
         };
-        let id = self.inner.shared.register_dedicated(info);
+        let Some(id) = self.inner.shared.register_dedicated(info) else {
+            return Err(ExecError::ShuttingDown);
+        };
         let shutdown_rx = self.inner.shared.shutdown_tx.subscribe();
         let shared = Arc::clone(&self.inner.shared);
         let comm_for_thread = comm.clone();

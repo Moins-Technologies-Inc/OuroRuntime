@@ -1,7 +1,7 @@
 //! Linux file-descriptor readiness notifications over `tokio::io::unix::AsyncFd` (CORE-010 §1).
 
-use core::future::Future;
-use core::pin::Pin;
+use core::future::{Future, poll_fn};
+use core::pin::{Pin, pin};
 use core::task::{Context, Poll};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
@@ -37,13 +37,25 @@ impl Drop for FdWatchInner {
 /// Created via [`Exec::watch_fd`]. Readiness is cleared before it is reported, so consumers
 /// must drain to `EAGAIN` (inotify, pipes, sockets) or re-`pread` at offset 0 (sysfs `POLLPRI`).
 ///
-/// ```no_run
+/// ```
+/// # #[cfg(target_os = "linux")]
+/// # {
+/// use std::io::Write;
 /// use std::os::fd::OwnedFd;
-/// use ouro_runtime::{Exec, Interest};
+/// use std::os::unix::net::UnixStream;
+/// use std::time::Duration;
+/// use ouro_runtime::{AppInfo, AppKind, Interest, exec, init};
 ///
-/// fn register(ex: &Exec, fd: OwnedFd) {
-///     let _watch = ex.watch_fd("demo", fd, Interest::READABLE).unwrap();
-/// }
+/// let rt = init(AppInfo { name: "doc-fd", version: "0.1.0", kind: AppKind::Test }).unwrap();
+/// let ex = exec().unwrap();
+/// let (rx, mut tx) = UnixStream::pair().unwrap();
+/// rx.set_nonblocking(true).unwrap();
+/// let watch = ex.watch_fd("demo", OwnedFd::from(rx), Interest::READABLE).unwrap();
+/// tx.write_all(b"x").unwrap();
+/// let ready = ex.run(async move { watch.ready().await }, Duration::from_secs(1)).unwrap().unwrap();
+/// assert!(ready.is_readable());
+/// let _ = rt.shutdown();
+/// # }
 /// ```
 pub struct FdWatch {
     inner: Arc<FdWatchInner>,
@@ -107,17 +119,43 @@ impl AsFd for FdWatch {
 }
 
 async fn ready_inner(inner: &FdWatchInner) -> Result<Ready, RunError> {
-    let mut guard = inner
-        .async_fd
-        .ready(inner.interest)
-        .await
-        .map_err(|source| RunError::Io {
-            source,
-            trace: Trace::capture(),
-        })?;
-    let ready = guard.ready();
-    guard.clear_ready();
-    Ok(ready)
+    if inner.shared.admission.is_closed() {
+        return Err(RunError::ShuttingDown);
+    }
+    let mut shutdown_rx = inner.shared.shutdown_tx.subscribe();
+    let mut shut_fut = pin!(async move {
+        while !*shutdown_rx.borrow() {
+            if shutdown_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut ready_fut = pin!(inner.async_fd.ready(inner.interest));
+
+    poll_fn(|cx| {
+        if shut_fut.as_mut().poll(cx).is_ready() || inner.shared.admission.is_closed() {
+            return Poll::Ready(Err(RunError::ShuttingDown));
+        }
+        match ready_fut.as_mut().poll(cx) {
+            Poll::Ready(Ok(mut guard)) => {
+                let ready = guard.ready();
+                guard.clear_ready();
+                Poll::Ready(Ok(ready))
+            }
+            Poll::Ready(Err(source)) => {
+                if inner.shared.admission.is_closed() {
+                    Poll::Ready(Err(RunError::ShuttingDown))
+                } else {
+                    Poll::Ready(Err(RunError::Io {
+                        source,
+                        trace: Trace::capture(),
+                    }))
+                }
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
 }
 
 type ReadyBoxFuture = Pin<Box<dyn Future<Output = Result<Ready, RunError>> + Send>>;
@@ -171,9 +209,15 @@ impl Exec {
             deprecated,
             reason = "tokio 1.54 deprecated AsyncFd::with_interest in favor of unsafe register_with_interest without a safe AsFd constructor; OwnedFd guarantees I/O safety under #![forbid(unsafe_code)]"
         )]
-        let async_fd = AsyncFd::with_interest(fd, interest).map_err(|source| RunError::Io {
-            source,
-            trace: Trace::capture(),
+        let async_fd = AsyncFd::with_interest(fd, interest).map_err(|source| {
+            if self.inner.shared.admission.is_closed() {
+                RunError::ShuttingDown
+            } else {
+                RunError::Io {
+                    source,
+                    trace: Trace::capture(),
+                }
+            }
         })?;
         self.inner.shared.fd_watches.fetch_add(1, Ordering::AcqRel);
         if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
