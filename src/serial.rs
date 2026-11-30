@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
 use crate::exec::Exec;
+use crate::exec_shared::AdmissionPermit;
 use crate::tls::RuntimeLogGuard;
 
 /// Minimum interval between rate-limited `"serial queue full"` warnings per queue.
@@ -73,7 +74,6 @@ impl<M: fmt::Debug> std::error::Error for SendError<M> {}
 /// ```
 pub struct Batch<'q, M> {
     items: &'q mut VecDeque<M>,
-    queued_len: &'q AtomicUsize,
 }
 
 impl<M> Batch<'_, M> {
@@ -94,25 +94,19 @@ impl<M> Batch<'_, M> {
     /// Dropping the returned iterator early leaves all unyielded items in place for the
     /// next batch.
     pub fn drain(&mut self) -> impl Iterator<Item = M> + '_ {
-        BatchDrain {
-            items: self.items,
-            queued_len: self.queued_len,
-        }
+        BatchDrain { items: self.items }
     }
 }
 
 struct BatchDrain<'a, M> {
     items: &'a mut VecDeque<M>,
-    queued_len: &'a AtomicUsize,
 }
 
 impl<M> Iterator for BatchDrain<'_, M> {
     type Item = M;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let item = self.items.pop_front()?;
-        self.queued_len.fetch_sub(1, Ordering::AcqRel);
-        Some(item)
+        self.items.pop_front()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -125,6 +119,7 @@ impl<M> ExactSizeIterator for BatchDrain<'_, M> {}
 
 trait ErasedRunner: Send {
     fn run_loop(self: Box<Self>);
+    fn stop_and_drop(self: Box<Self>);
 }
 
 enum RunnerSlot {
@@ -133,10 +128,9 @@ enum RunnerSlot {
     Stopped,
 }
 
-struct SerialShared<M> {
+struct SerialShared {
     name: &'static str,
     capacity: usize,
-    tx: mpsc::Sender<M>,
     queued_len: AtomicUsize,
     gone: AtomicBool,
     epoch: Instant,
@@ -145,7 +139,7 @@ struct SerialShared<M> {
     slot: Mutex<RunnerSlot>,
 }
 
-impl<M> SerialShared<M> {
+impl SerialShared {
     fn warn_full_rate_limited(&self) {
         let now_ms = u64::try_from(self.epoch.elapsed().as_millis())
             .unwrap_or(u64::MAX)
@@ -168,7 +162,7 @@ impl<M> SerialShared<M> {
 }
 
 struct SerialRunner<S, M, F> {
-    shared: Arc<SerialShared<M>>,
+    shared: Arc<SerialShared>,
     rx: mpsc::Receiver<M>,
     leftovers: VecDeque<M>,
     state: S,
@@ -183,10 +177,10 @@ where
     F: FnMut(&mut S, &mut Batch<'_, M>) + Send + 'static,
 {
     fn run_loop(mut self: Box<Self>) {
-        // True on entry (woken by a `try_send`) or immediately after a permitted panic restart
-        // with remaining leftovers. Normal return clears it so undrained leftovers wait for new
-        // arrivals instead of busy-looping.
-        let mut should_run = true;
+        // False on entry from `Idle`: `on_batch` runs only if `rx.try_recv()` yields at least
+        // one `Ok(msg)` (preventing spurious re-runs of stale leftovers on empty `rx`, B3).
+        // Permitted panic restarts inside the loop set `should_run = !self.leftovers.is_empty()`.
+        let mut should_run = false;
         loop {
             if self.shared.gone.load(Ordering::Acquire) || self.shared.exec.is_shutting_down() {
                 self.stop_and_drop();
@@ -224,10 +218,14 @@ where
 
             let batch_start = Instant::now();
             let before_len = self.leftovers.len();
+            // Subtract the active batch from `queued_len` right before `on_batch` so streaming
+            // drains allow up to `capacity` concurrent sends (B2).
+            self.shared
+                .queued_len
+                .fetch_sub(before_len, Ordering::AcqRel);
             let panicked = {
                 let mut batch = Batch {
                     items: &mut self.leftovers,
-                    queued_len: &self.shared.queued_len,
                 };
                 let state = &mut self.state;
                 let on_batch = &mut self.on_batch;
@@ -236,7 +234,14 @@ where
                 }))
                 .is_err()
             };
-            let consumed = before_len.saturating_sub(self.leftovers.len());
+            // Re-account any undrained leftovers immediately on both Ok and Err (B2/F26).
+            let after_len = self.leftovers.len();
+            if after_len > 0 {
+                self.shared
+                    .queued_len
+                    .fetch_add(after_len, Ordering::AcqRel);
+            }
+            let consumed = before_len.saturating_sub(after_len);
             let elapsed_us = u64::try_from(batch_start.elapsed().as_micros()).unwrap_or(u64::MAX);
 
             if panicked {
@@ -263,7 +268,6 @@ where
                         .load(Ordering::Acquire),
                 );
                 if self.restarts_used > max_restarts {
-                    self.shared.gone.store(true, Ordering::Release);
                     self.stop_and_drop();
                     return;
                 }
@@ -283,15 +287,11 @@ where
             }
         }
     }
-}
 
-impl<S, M, F> SerialRunner<S, M, F>
-where
-    S: Send + 'static,
-    M: Send + 'static,
-    F: FnMut(&mut S, &mut Batch<'_, M>) + Send + 'static,
-{
-    fn stop_and_drop(self: Box<Self>) {
+    fn stop_and_drop(mut self: Box<Self>) {
+        // Close `rx` first before setting `Stopped` so any concurrent `tx.try_send(msg)`
+        // returns `Err(TrySendError::Closed(m)) -> Err(SendError::Gone(m))` (B1).
+        self.rx.close();
         self.shared.gone.store(true, Ordering::Release);
         {
             let mut guard = self
@@ -304,12 +304,31 @@ where
                 *guard = RunnerSlot::Stopped;
             }
         }
+        // Drain remaining channel items and subtract all discarded counts so `serial.len() == 0`
+        // once `Gone` (B2), dropping user values strictly outside every lock.
+        let mut discarded = self.leftovers.len();
+        while let Ok(msg) = self.rx.try_recv() {
+            discarded = discarded.saturating_add(1);
+            drop(msg);
+        }
+        if discarded > 0 {
+            self.shared
+                .queued_len
+                .fetch_sub(discarded, Ordering::AcqRel);
+        }
         // Drop `self` (state `S`, closure `F`, `leftovers`, `rx`) outside every lock.
         drop(self);
     }
+}
 
+impl<S, M, F> SerialRunner<S, M, F>
+where
+    S: Send + 'static,
+    M: Send + 'static,
+    F: FnMut(&mut S, &mut Batch<'_, M>) + Send + 'static,
+{
     /// Returns `None` if parked (or stopped) and the blocking job should exit,
-    /// or `Some(self)` if a concurrent `try_send` requested a reschedule.
+    /// or `Some(self)` if a concurrent `try_send` (or `Serial::drop`) requested a reschedule.
     fn try_park(self: Box<Self>) -> Option<Box<Self>> {
         let shared = Arc::clone(&self.shared);
         let mut guard = shared
@@ -330,7 +349,7 @@ where
             }
             RunnerSlot::Stopped | RunnerSlot::Idle(_) => {
                 drop(guard);
-                drop(self);
+                self.stop_and_drop();
                 None
             }
         }
@@ -357,7 +376,8 @@ where
 /// let _ = rt.shutdown();
 /// ```
 pub struct Serial<M> {
-    shared: Arc<SerialShared<M>>,
+    tx: Option<mpsc::Sender<M>>,
+    shared: Arc<SerialShared>,
 }
 
 pub(crate) fn new_serial<S, M, F>(
@@ -377,7 +397,6 @@ where
     let shared = Arc::new(SerialShared {
         name,
         capacity: cap,
-        tx,
         queued_len: AtomicUsize::new(0),
         gone: AtomicBool::new(false),
         epoch: Instant::now(),
@@ -404,7 +423,10 @@ where
         *guard = RunnerSlot::Idle(runner);
     }
 
-    Serial { shared }
+    Serial {
+        tx: Some(tx),
+        shared,
+    }
 }
 
 impl<M: Send> Serial<M> {
@@ -414,7 +436,13 @@ impl<M: Send> Serial<M> {
     /// (including undrained leftovers), or [`SendError::Gone`] once the queue has stopped or
     /// runtime shutdown has begun.
     pub fn try_send(&self, msg: M) -> Result<(), SendError<M>> {
-        if self.shared.gone.load(Ordering::Acquire) || self.shared.exec.is_shutting_down() {
+        // Acquire admission permit BEFORE consuming `msg` so pre-spawn shutdown returns
+        // `Err(SendError::Gone(msg))` rather than falsely returning `Ok(())` (B1).
+        let Some(permit) = AdmissionPermit::try_acquire(self.shared.exec.shared()) else {
+            return Err(SendError::Gone(msg));
+        };
+        if self.shared.gone.load(Ordering::Acquire) {
+            drop(permit);
             return Err(SendError::Gone(msg));
         }
 
@@ -422,6 +450,7 @@ impl<M: Send> Serial<M> {
         let mut cur = self.shared.queued_len.load(Ordering::Acquire);
         loop {
             if cur >= self.shared.capacity {
+                drop(permit);
                 self.shared.warn_full_rate_limited();
                 return Err(SendError::Full(msg));
             }
@@ -436,60 +465,84 @@ impl<M: Send> Serial<M> {
             }
         }
 
-        match self.shared.tx.try_send(msg) {
-            Ok(()) => {}
-            Err(TrySendError::Full(m)) => {
-                self.shared.queued_len.fetch_sub(1, Ordering::AcqRel);
-                self.shared.warn_full_rate_limited();
-                return Err(SendError::Full(m));
-            }
-            Err(TrySendError::Closed(m)) => {
-                self.shared.queued_len.fetch_sub(1, Ordering::AcqRel);
-                self.shared.gone.store(true, Ordering::Release);
-                return Err(SendError::Gone(m));
-            }
-        }
+        let Some(tx) = self.tx.as_ref() else {
+            self.shared.queued_len.fetch_sub(1, Ordering::AcqRel);
+            drop(permit);
+            return Err(SendError::Gone(msg));
+        };
 
-        let runner_to_spawn = {
+        let mut runner_to_spawn: Option<Box<dyn ErasedRunner>> = None;
+        let mut runner_to_stop: Option<Box<dyn ErasedRunner>> = None;
+        let mut send_err: Option<SendError<M>> = None;
+        let mut warn_full = false;
+
+        {
             let mut guard = self
                 .shared
                 .slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match &mut *guard {
-                RunnerSlot::Idle(_) => {
-                    let prev =
-                        core::mem::replace(&mut *guard, RunnerSlot::Running { reschedule: false });
-                    if let RunnerSlot::Idle(runner) = prev {
-                        Some(runner)
-                    } else {
-                        None
+                RunnerSlot::Stopped => {
+                    send_err = Some(SendError::Gone(msg));
+                }
+                RunnerSlot::Idle(_) => match tx.try_send(msg) {
+                    Ok(()) => {
+                        let prev = core::mem::replace(
+                            &mut *guard,
+                            RunnerSlot::Running { reschedule: false },
+                        );
+                        if let RunnerSlot::Idle(runner) = prev {
+                            runner_to_spawn = Some(runner);
+                        }
                     }
-                }
-                RunnerSlot::Running { reschedule } => {
-                    *reschedule = true;
-                    None
-                }
-                RunnerSlot::Stopped => None,
+                    Err(TrySendError::Full(m)) => {
+                        warn_full = true;
+                        send_err = Some(SendError::Full(m));
+                    }
+                    Err(TrySendError::Closed(m)) => {
+                        let prev = core::mem::replace(&mut *guard, RunnerSlot::Stopped);
+                        if let RunnerSlot::Idle(runner) = prev {
+                            runner_to_stop = Some(runner);
+                        }
+                        self.shared.gone.store(true, Ordering::Release);
+                        send_err = Some(SendError::Gone(m));
+                    }
+                },
+                RunnerSlot::Running { reschedule } => match tx.try_send(msg) {
+                    Ok(()) => {
+                        *reschedule = true;
+                    }
+                    Err(TrySendError::Full(m)) => {
+                        warn_full = true;
+                        send_err = Some(SendError::Full(m));
+                    }
+                    Err(TrySendError::Closed(m)) => {
+                        self.shared.gone.store(true, Ordering::Release);
+                        send_err = Some(SendError::Gone(m));
+                    }
+                },
             }
-        };
+        }
+
+        if let Some(runner) = runner_to_stop {
+            runner.stop_and_drop();
+        }
+        if let Some(err) = send_err {
+            self.shared.queued_len.fetch_sub(1, Ordering::AcqRel);
+            drop(permit);
+            if warn_full {
+                self.shared.warn_full_rate_limited();
+            }
+            return Err(err);
+        }
 
         if let Some(runner) = runner_to_spawn {
-            let spawned = self
-                .shared
+            self.shared
                 .exec
-                .spawn_blocking_detached(move || runner.run_loop());
-            if !spawned {
-                self.shared.gone.store(true, Ordering::Release);
-                let mut guard = self
-                    .shared
-                    .slot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !matches!(*guard, RunnerSlot::Idle(_)) {
-                    *guard = RunnerSlot::Stopped;
-                }
-            }
+                .spawn_blocking_with_permit(permit, move || runner.run_loop());
+        } else {
+            drop(permit);
         }
 
         Ok(())
@@ -510,20 +563,36 @@ impl<M: Send> Serial<M> {
 
 impl<M> Drop for Serial<M> {
     fn drop(&mut self) {
-        self.shared.gone.store(true, Ordering::Release);
+        // Close `tx` first so an active `Running` batch drains all already-accepted messages
+        // until `TryRecvError::Disconnected`, then calls `stop_and_drop()` (B1).
+        drop(self.tx.take());
         let idle_runner = {
             let mut guard = self
                 .shared
                 .slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match core::mem::replace(&mut *guard, RunnerSlot::Stopped) {
-                RunnerSlot::Idle(runner) => Some(runner),
-                RunnerSlot::Running { .. } | RunnerSlot::Stopped => None,
+            match &mut *guard {
+                RunnerSlot::Idle(_) => {
+                    self.shared.gone.store(true, Ordering::Release);
+                    match core::mem::replace(&mut *guard, RunnerSlot::Stopped) {
+                        RunnerSlot::Idle(runner) => Some(runner),
+                        RunnerSlot::Running { .. } | RunnerSlot::Stopped => None,
+                    }
+                }
+                RunnerSlot::Running { reschedule } => {
+                    // Wake `try_park` if the runner is about to park so it observes
+                    // `Disconnected` and drops `S` cleanly without leaking an `Idle` cycle.
+                    *reschedule = true;
+                    None
+                }
+                RunnerSlot::Stopped => None,
             }
         };
-        // Drop `idle_runner` (state `S`, closure `F`, `leftovers`, `rx`) strictly outside the lock.
-        drop(idle_runner);
+        // Stop and drop `idle_runner` (state `S`, closure `F`, `leftovers`, `rx`) strictly outside the lock.
+        if let Some(runner) = idle_runner {
+            runner.stop_and_drop();
+        }
     }
 }
 
@@ -534,11 +603,7 @@ mod tests {
     #[test]
     fn batch_early_drop_preserves_remaining_items_and_updates_len() {
         let mut items = VecDeque::from([10u32, 20, 30]);
-        let queued = AtomicUsize::new(3);
-        let mut batch = Batch {
-            items: &mut items,
-            queued_len: &queued,
-        };
+        let mut batch = Batch { items: &mut items };
         assert_eq!(batch.len(), 3);
         assert!(!batch.is_empty());
 
@@ -550,11 +615,9 @@ mod tests {
         }
 
         assert_eq!(batch.len(), 2);
-        assert_eq!(queued.load(Ordering::Acquire), 2);
         let rest: Vec<u32> = batch.drain().collect();
         assert_eq!(rest, vec![20, 30]);
         assert!(batch.is_empty());
-        assert_eq!(queued.load(Ordering::Acquire), 0);
     }
 
     #[test]
@@ -563,5 +626,64 @@ mod tests {
         let gone = SendError::Gone("secret-payload");
         assert!(!full.to_string().contains("secret-payload"));
         assert!(!gone.to_string().contains("secret-payload"));
+    }
+
+    #[test]
+    fn run_loop_with_leftovers_and_empty_rx_does_not_call_on_batch_and_reparks() {
+        let (exec, _rt) = Exec::new_isolated_for_test();
+        let (tx, rx) = mpsc::channel::<u32>(4);
+        let shared = Arc::new(SerialShared {
+            name: "b3-unit",
+            capacity: 4,
+            queued_len: AtomicUsize::new(2),
+            gone: AtomicBool::new(false),
+            epoch: Instant::now(),
+            last_full_warn_ms: AtomicU64::new(0),
+            exec,
+            slot: Mutex::new(RunnerSlot::Running { reschedule: false }),
+        });
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let seen = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let seen_c = Arc::clone(&seen);
+
+        let runner = Box::new(SerialRunner {
+            shared: Arc::clone(&shared),
+            rx,
+            leftovers: VecDeque::from([10u32, 20]),
+            state: (),
+            on_batch: move |(): &mut (), batch: &mut Batch<'_, u32>| {
+                calls_c.fetch_add(1, Ordering::AcqRel);
+                seen_c.lock().unwrap().extend(batch.drain());
+            },
+            restarts_used: 0,
+        });
+
+        // Enter run_loop with non-empty leftovers and empty rx: must NOT call on_batch,
+        // and must cleanly re-park preserving leftovers.
+        runner.run_loop();
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            0,
+            "on_batch must not run when rx is empty"
+        );
+        assert_eq!(shared.queued_len.load(Ordering::Acquire), 2);
+
+        // Verify runner re-parked cleanly and preserved leftovers [10, 20] ahead of new send 30.
+        let parked = {
+            let mut guard = shared.slot.lock().unwrap();
+            match core::mem::replace(&mut *guard, RunnerSlot::Running { reschedule: false }) {
+                RunnerSlot::Idle(r) => r,
+                _ => panic!("runner should have re-parked in RunnerSlot::Idle"),
+            }
+        };
+        tx.try_send(30).expect("send 30");
+        shared.queued_len.fetch_add(1, Ordering::AcqRel);
+        parked.run_loop();
+
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert_eq!(*seen.lock().unwrap(), vec![10, 20, 30]);
+        assert_eq!(shared.queued_len.load(Ordering::Acquire), 0);
     }
 }

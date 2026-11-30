@@ -298,10 +298,11 @@ impl Exec {
         self.inner.shared.admission.is_closed()
     }
 
-    pub(crate) fn spawn_blocking_detached(&self, f: impl FnOnce() + Send + 'static) -> bool {
-        let Some(permit) = AdmissionPermit::try_acquire(&self.inner.shared) else {
-            return false;
-        };
+    pub(crate) fn spawn_blocking_with_permit(
+        &self,
+        permit: AdmissionPermit,
+        f: impl FnOnce() + Send + 'static,
+    ) {
         let shared = Arc::clone(&self.inner.shared);
         let _cancel = shared.blocking_queue.enqueue(Box::new(move || {
             let _permit = permit;
@@ -312,13 +313,28 @@ impl Exec {
         drop(self.inner.handle.spawn_blocking(move || {
             shared_worker.blocking_queue.run_worker_drain();
         }));
-        true
     }
 
     /// Access the underlying Tokio runtime handle (for zbus/Iroh integration).
     #[must_use]
     pub fn tokio(&self) -> &tokio::runtime::Handle {
         &self.inner.handle
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_isolated_for_test() -> (Self, tokio::runtime::Runtime) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("isolated test tokio runtime");
+        let (shared, _s_rx, _b_rx) = ExecShared::new(&crate::config::RuntimeConfig::default());
+        let handle = rt.handle().clone();
+        let jh = std::thread::spawn(|| crate::runtime::ShutdownReport {
+            timed_out: false,
+            live_jobs: 0,
+        });
+        let inner = Arc::new(ExecInner::new(handle, Arc::new(shared), jh));
+        (Self { inner }, rt)
     }
 }
 

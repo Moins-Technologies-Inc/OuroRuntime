@@ -7,8 +7,8 @@ use ouro_config::Section;
 use ouro_runtime::error::{self, Trace};
 use ouro_runtime::{
     AppInfo, AppKind, ApplyError, ExecError, InitError, InvalidFilterError, JobError, LogConfig,
-    Redacted, ReloadError, RunError, RuntimeConfig, ShutdownReport, SubscriberError, exec,
-    perf_span,
+    RecvError, Redacted, ReloadError, RunError, RuntimeConfig, SendError, ShutdownReport,
+    SubscriberError, exec, perf_span, queue,
 };
 use tracing_subscriber::layer::SubscriberExt;
 
@@ -150,6 +150,9 @@ fn public_error_types_are_send_sync_error() {
     assert_err::<SubscriberError>();
     assert_err::<InvalidFilterError>();
     assert_err::<ReloadError>();
+    assert_err::<RecvError>();
+    assert_err::<SendError<u32>>();
+    assert_err::<queue::Gone<u32>>();
 
     let _info = AppInfo {
         name: "test",

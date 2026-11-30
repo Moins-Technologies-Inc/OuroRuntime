@@ -332,3 +332,85 @@ proptest! {
         prop_assert_eq!(rx.try_recv(), None);
     }
 }
+
+#[test]
+fn m2_into_stream_accepts_non_static_borrowed_keys_and_values() {
+    let key_owned = String::from("borrowed-key");
+    let val_owned = String::from("borrowed-val");
+    let (tx, rx) = Coalescing::<&str, &str>::new(nz(2));
+    tx.push(key_owned.as_str(), val_owned.as_str())
+        .expect("push borrowed");
+    drop(tx);
+
+    let mut stream = pin!(rx.into_stream());
+    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    assert_eq!(
+        stream.as_mut().poll_next(&mut cx),
+        Poll::Ready(Some(Item::Value("borrowed-key", "borrowed-val")))
+    );
+    assert_eq!(stream.as_mut().poll_next(&mut cx), Poll::Ready(None));
+}
+
+#[test]
+fn m3_waker_wake_and_drop_reenter_coalescing_without_deadlock() {
+    struct ReenterWaker {
+        tx: Producer<u32, u32>,
+        woke: Arc<AtomicUsize>,
+        dropped: Arc<AtomicUsize>,
+    }
+    impl Wake for ReenterWaker {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            if self.woke.fetch_add(1, Ordering::AcqRel) == 0 {
+                let _res = self.tx.push(2, 200);
+            }
+        }
+    }
+    impl Drop for ReenterWaker {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::AcqRel);
+            let _res = self.tx.push(3, 300);
+        }
+    }
+
+    let t0 = Instant::now();
+    let (tx, rx) = Coalescing::<u32, u32>::new(nz(8));
+    let woke = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+
+    let mut stream = pin!(rx.into_stream());
+    {
+        let waker = Waker::from(Arc::new(ReenterWaker {
+            tx: tx.clone(),
+            woke: Arc::clone(&woke),
+            dropped: Arc::clone(&dropped),
+        }));
+        let mut cx = Context::from_waker(&waker);
+        assert_eq!(stream.as_mut().poll_next(&mut cx), Poll::Pending);
+
+        // Push triggers Notify::notify_waiters() -> calls ReenterWaker::wake_by_ref -> tx.push(2, 200).
+        tx.push(1, 100).expect("push 1");
+        // Drop waker -> calls ReenterWaker::drop -> tx.push(3, 300).
+    }
+
+    let noop_waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut cx = Context::from_waker(&noop_waker);
+    assert_eq!(
+        stream.as_mut().poll_next(&mut cx),
+        Poll::Ready(Some(Item::Value(1, 100)))
+    );
+    assert_eq!(
+        stream.as_mut().poll_next(&mut cx),
+        Poll::Ready(Some(Item::Value(2, 200)))
+    );
+    assert_eq!(
+        stream.as_mut().poll_next(&mut cx),
+        Poll::Ready(Some(Item::Value(3, 300)))
+    );
+    assert!(woke.load(Ordering::Acquire) >= 1);
+    assert!(dropped.load(Ordering::Acquire) >= 1);
+    assert!(t0.elapsed() <= Duration::from_secs(5));
+}

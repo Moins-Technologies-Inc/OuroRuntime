@@ -34,7 +34,7 @@ const OVERFLOW_WARN_INTERVAL_MS: u64 = 60_000;
 /// let err = Gone(("k", 1u32));
 /// assert_eq!(err.0, ("k", 1));
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Gone<T>(pub T);
 
 impl<T> fmt::Display for Gone<T> {
@@ -54,7 +54,7 @@ impl<T: fmt::Debug> std::error::Error for Gone<T> {}
 /// let r: Item<&str, u32> = Item::Resync { dropped: 3 };
 /// assert_ne!(v, r);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Item<K, V> {
     /// Latest value for `K` in FIFO insertion order.
     Value(K, V),
@@ -432,6 +432,12 @@ impl<K: Eq + Hash + Clone, V> Coalescing<K, V> {
     /// dropped and the queue is empty.
     pub async fn next(&self) -> Option<Item<K, V>> {
         loop {
+            // Fast path: return ready items/close without registering a `Notify` waiter.
+            match self.try_pop() {
+                PopResult::Item(item) => return Some(item),
+                PopResult::Closed => return None,
+                PopResult::Empty => {}
+            }
             let notified = self.shared.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -447,8 +453,8 @@ impl<K: Eq + Hash + Clone, V> Coalescing<K, V> {
     /// Convert this receiver into a [`futures_core::Stream`] of [`Item`]s.
     pub fn into_stream(self) -> impl Stream<Item = Item<K, V>> + Send
     where
-        K: Send + 'static,
-        V: Send + 'static,
+        K: Send,
+        V: Send,
     {
         CoalescingStream {
             queue: self,
@@ -462,16 +468,24 @@ struct CoalescingStream<K: Eq + Hash + Clone, V> {
     notified: Option<Pin<Box<OwnedNotified>>>,
 }
 
-impl<K: Eq + Hash + Clone + Send + 'static, V: Send + 'static> Stream for CoalescingStream<K, V> {
+impl<K: Eq + Hash + Clone + Send, V: Send> Stream for CoalescingStream<K, V> {
     type Item = Item<K, V>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         loop {
+            // Fast path: check `try_pop()` before allocating/linking `OwnedNotified`.
             if this.notified.is_none() {
-                let mut fut = Box::pin(Arc::clone(&this.queue.shared.notify).notified_owned());
-                fut.as_mut().enable();
-                this.notified = Some(fut);
+                match this.queue.try_pop() {
+                    PopResult::Item(item) => return Poll::Ready(Some(item)),
+                    PopResult::Closed => return Poll::Ready(None),
+                    PopResult::Empty => {
+                        let mut fut =
+                            Box::pin(Arc::clone(&this.queue.shared.notify).notified_owned());
+                        fut.as_mut().enable();
+                        this.notified = Some(fut);
+                    }
+                }
             }
 
             match this.queue.try_pop() {
