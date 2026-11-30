@@ -17,7 +17,7 @@ default = []
 error-trace = []
 
 [dependencies]
-futures-core = { version = "0.3", default-features = false }
+futures-core = { version = "0.3.34", default-features = false }
 log = { version = "0.4.29", default-features = false, features = ["std"] }
 ouro-config = { git = "ssh://git@github.com/Moins-Technologies-Inc/OuroConfig.git", rev = "56af027ce2600c2c10515a8d03f1884b21b2b2ac", default-features = false, features = ["store", "fs"] }
 serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }

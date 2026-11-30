@@ -116,6 +116,32 @@ fn chan_bounded_unbounded_oneshot_and_r10() {
     let enter_val = ex.enter(|| erx.recv_blocking().expect("enter recv"));
     assert_eq!(enter_val, Some(4));
 
+    // CORE-010:544 — chan::Receiver::recv_blocking succeeds inside Exec::serial on_batch.
+    let (stx, srx) = chan::bounded::<u32>(NonZeroUsize::new(4).expect("non-zero"));
+    let (sres_tx, sres_rx) = chan::oneshot::<Option<u32>>();
+    let serial = ex.serial(
+        "chan-serial",
+        NonZeroUsize::new(4).expect("non-zero"),
+        Some((srx, sres_tx)),
+        |state, batch| {
+            if batch.drain().count() > 0
+                && let Some((mut rx, tx)) = state.take()
+            {
+                let v = rx.recv_blocking().expect("serial recv_blocking");
+                tx.send(v).expect("serial send result");
+            }
+        },
+    );
+    stx.try_send(5).expect("send 5");
+    serial.try_send(()).expect("serial try_send");
+    assert_eq!(
+        ex.run(sres_rx, Duration::from_secs(2))
+            .expect("serial run")
+            .expect("serial oneshot ok"),
+        Some(5)
+    );
+    drop(serial);
+
     // 6. B1 regression: saturate all blocking_max = 4 pool threads in Receiver::recv_blocking
     //    and OneshotReceiver::recv_blocking fed by inner Exec::blocking / Exec::cpu jobs (< 1s).
     {
