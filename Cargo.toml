@@ -1,0 +1,47 @@
+[package]
+name = "ouro-runtime"
+version = "0.1.0"
+description = "Process runtime for OuroCore: tracing setup, shared executor, and error discipline"
+edition = "2024"
+rust-version = "1.100"
+license = "LicenseRef-Proprietary"
+publish = false
+
+[lib]
+name = "ouro_runtime"
+path = "src/lib.rs"
+
+[features]
+default = []
+# Capture backtrace and span trace in release builds too.
+error-trace = []
+
+[dependencies]
+log = { version = "0.4.29", default-features = false, features = ["std"] }
+ouro-config = { git = "ssh://git@github.com/Moins-Technologies-Inc/OuroConfig.git", rev = "3140c3001180e8e579a3dc7a201f58ed42eb1c33", default-features = false, features = ["store", "fs"] }
+serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
+thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
+tokio = { version = "1.50", default-features = false, features = ["rt", "net", "time", "sync"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-error = { version = "0.2.1", default-features = false }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "fmt", "registry", "ansi", "smallvec", "tracing-log"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+indexing_slicing = "deny"
+let_underscore_must_use = "deny"
+let_underscore_future = "deny"
+map_err_ignore = "deny"
+
+[lints.cargo]
+unused_dependencies = "deny"
