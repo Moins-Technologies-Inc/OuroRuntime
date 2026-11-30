@@ -1,4 +1,4 @@
-//! Process runtime for OuroCore (`ouro-runtime`, CORE-010 rev 6.6 Slice 1a).
+//! Process runtime for OuroCore (`ouro-runtime`, CORE-010 rev 6.6 Slices 1a & 1b).
 //!
 //! Owns the single shared executor ([`Exec`]), tracing initialisation ([`init`], [`Runtime`]),
 //! R10 reentrancy detection ([`on_async_worker`]), and shared error discipline ([`error`]).
@@ -15,8 +15,10 @@ mod exec_shared;
 mod exec_state;
 mod job;
 mod logging;
+pub mod queue;
 mod redacted;
 mod runtime;
+mod serial;
 mod tls;
 
 /// Tokio time types re-exported for code already inside [`Exec`] context (R13).
@@ -30,14 +32,15 @@ pub use config::{
     SpanEvents, TargetMap,
 };
 pub use errors::{
-    ApplyError, ExecError, InitError, InvalidFilterError, JobError, ReloadError, RunError,
-    SubscriberError,
+    ApplyError, ExecError, InitError, InvalidFilterError, JobError, RecvError, ReloadError,
+    RunError, SubscriberError,
 };
 #[doc(hidden)]
 pub use exec::JobFuture;
 pub use exec::{Exec, Job, ThreadBudget, ThreadInfo, exec, on_async_worker};
 pub use redacted::Redacted;
 pub use runtime::{AppInfo, AppKind, Applied, Runtime, ShutdownReport, init};
+pub use serial::{Batch, SendError, Serial};
 
 /// Create a `debug`-level tracing span on target `"ouro_perf"`.
 ///
