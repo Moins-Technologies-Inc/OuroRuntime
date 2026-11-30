@@ -21,6 +21,7 @@ use crate::exec_shared::{AdmissionPermit, BolPermit, ExecInner, ExecShared};
 use crate::exec_state;
 use crate::job::{ReportSlot, WaitOutcome, wait_future_with_stealing};
 use crate::runtime;
+use crate::serial::{self, Batch, Serial};
 use crate::tls::{AsyncWorkerGuard, PoolThreadGuard, RuntimeLogGuard};
 
 pub use crate::job::{Job, JobFuture};
@@ -254,6 +255,64 @@ impl Exec {
     #[must_use]
     pub fn budget(&self) -> ThreadBudget {
         self.inner.shared.budget()
+    }
+
+    /// Create a bounded FIFO serial queue processed one batch at a time on the blocking pool.
+    ///
+    /// No thread exists while the queue is empty. Panicking batches are caught, logged, and
+    /// restarted up to `runtime.serial_restarts` times before the queue transitions to `Gone`.
+    ///
+    /// ```
+    /// use core::num::NonZeroUsize;
+    /// use ouro_runtime::{AppInfo, AppKind, exec, init};
+    ///
+    /// let rt = init(AppInfo { name: "doc-exec-serial", version: "0.1.0", kind: AppKind::Test }).unwrap();
+    /// let ex = exec().unwrap();
+    /// let serial = ex.serial("doc", NonZeroUsize::MIN, (), |(), batch| {
+    ///     let _ = batch.drain().count();
+    /// });
+    /// serial.try_send(1u32).unwrap();
+    /// drop(serial);
+    /// let _ = rt.shutdown();
+    /// ```
+    #[must_use]
+    pub fn serial<S, M>(
+        &self,
+        name: &'static str,
+        capacity: NonZeroUsize,
+        state: S,
+        on_batch: impl FnMut(&mut S, &mut Batch<'_, M>) + Send + 'static,
+    ) -> Serial<M>
+    where
+        S: Send + 'static,
+        M: Send + 'static,
+    {
+        serial::new_serial(self.clone(), name, capacity, state, on_batch)
+    }
+
+    pub(crate) fn shared(&self) -> &Arc<ExecShared> {
+        &self.inner.shared
+    }
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.inner.shared.admission.is_closed()
+    }
+
+    pub(crate) fn spawn_blocking_detached(&self, f: impl FnOnce() + Send + 'static) -> bool {
+        let Some(permit) = AdmissionPermit::try_acquire(&self.inner.shared) else {
+            return false;
+        };
+        let shared = Arc::clone(&self.inner.shared);
+        let _cancel = shared.blocking_queue.enqueue(Box::new(move || {
+            let _permit = permit;
+            let _pool_guard = PoolThreadGuard::enter();
+            f();
+        }));
+        let shared_worker = Arc::clone(&shared);
+        drop(self.inner.handle.spawn_blocking(move || {
+            shared_worker.blocking_queue.run_worker_drain();
+        }));
+        true
     }
 
     /// Access the underlying Tokio runtime handle (for zbus/Iroh integration).

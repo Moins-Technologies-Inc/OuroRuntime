@@ -326,3 +326,39 @@ impl RunError {
         }
     }
 }
+
+/// Errors returned by synchronous queue/channel receive operations (for example
+/// [`crate::queue::Coalescing::recv`] and [`crate::queue::Coalescing::recv_timeout`]).
+///
+/// ```
+/// use ouro_runtime::RecvError;
+///
+/// let err = RecvError::Closed;
+/// assert_eq!(err.to_string(), "queue closed");
+/// ```
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum RecvError {
+    /// A synchronous receive was attempted on an async worker thread (R10).
+    #[error("synchronous receive refused on an async worker thread (R10)")]
+    Reentrant {
+        /// Creation-site trace.
+        trace: Trace,
+    },
+    /// The receive deadline elapsed before an item arrived.
+    #[error("receive timed out")]
+    Timeout,
+    /// All producers were dropped and no queued items remain.
+    #[error("queue closed")]
+    Closed,
+}
+
+impl RecvError {
+    #[cfg(any(debug_assertions, feature = "error-trace"))]
+    pub(crate) fn trace(&self) -> Option<&Trace> {
+        match self {
+            Self::Reentrant { trace } => Some(trace),
+            Self::Timeout | Self::Closed => None,
+        }
+    }
+}
