@@ -135,8 +135,10 @@ impl Exec {
             match catch_unwind(AssertUnwindSafe(f)) {
                 Ok(val) => {
                     slot_task.deliver(val);
-                    match tx.send(BlockingOutcome::Completed) {
-                        Ok(()) | Err(_) => {}
+                    if let Err(outcome) = tx.send(BlockingOutcome::Completed)
+                        && let Some(_log_guard) = RuntimeLogGuard::try_enter()
+                    {
+                        tracing::trace!(job = name, ?outcome, "blocking job receiver detached");
                     }
                 }
                 Err(_) => {
@@ -149,8 +151,10 @@ impl Exec {
                             "job panicked"
                         );
                     }
-                    match tx.send(BlockingOutcome::Panicked) {
-                        Ok(()) | Err(_) => {}
+                    if let Err(outcome) = tx.send(BlockingOutcome::Panicked)
+                        && let Some(_log_guard) = RuntimeLogGuard::try_enter()
+                    {
+                        tracing::trace!(job = name, ?outcome, "blocking job receiver detached");
                     }
                 }
             }
@@ -158,7 +162,7 @@ impl Exec {
 
         let shared_worker = Arc::clone(&shared);
         drop(self.inner.handle.spawn_blocking(move || {
-            shared_worker.blocking_queue.try_run_one();
+            shared_worker.blocking_queue.run_worker_drain();
         }));
 
         Job::from_blocking(name, rx, cancel, slot, shared)

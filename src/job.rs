@@ -45,43 +45,74 @@ pub(crate) fn wait_future_with_stealing<F: Future + Unpin>(
     let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
     let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
     let mut cx = Context::from_waker(&waker);
+    let mut ran_any_task = false;
+
+    let baton_pass_on_exit = |ran_any: bool| {
+        if !ran_any
+            && on_pool_thread()
+            && let Some(sh) = shared
+            && sh.blocking_queue.is_saturated()
+            && sh.blocking_queue.blocking_queued.load(Ordering::Acquire) > 0
+        {
+            sh.blocking_queue.wake_one_waiter();
+        }
+    };
 
     loop {
         if let Poll::Ready(res) = Pin::new(&mut fut).poll(&mut cx) {
+            baton_pass_on_exit(ran_any_task);
             return WaitOutcome::Completed(res);
         }
         if let Some(d) = timeout
             && d.is_zero()
         {
+            baton_pass_on_exit(ran_any_task);
             return WaitOutcome::TimedOut;
         }
         if let Some(dl) = deadline
             && Instant::now() >= dl
         {
+            baton_pass_on_exit(ran_any_task);
             return WaitOutcome::TimedOut;
         }
-        if on_pool_thread()
+
+        let waiter_guard = if on_pool_thread()
             && let Some(sh) = shared
-            && let Some(_steal_guard) = StealDepthGuard::try_enter()
         {
-            if sh.blocking_queue.try_run_one() {
+            if sh.blocking_queue.is_saturated()
+                && let Some(_steal_guard) = StealDepthGuard::try_enter()
+                && sh.blocking_queue.try_run_one()
+            {
+                ran_any_task = true;
                 continue;
             }
-            sh.blocking_queue.register_pool_waiter(thread::current());
-            if sh.blocking_queue.try_run_one() {
+            let mut guard = sh.blocking_queue.register_pool_waiter(thread::current());
+            if sh.blocking_queue.is_saturated()
+                && let Some(_steal_guard) = StealDepthGuard::try_enter()
+                && sh.blocking_queue.try_run_one()
+            {
+                guard.mark_ran_task();
+                ran_any_task = true;
                 continue;
             }
-        }
+            Some(guard)
+        } else {
+            None
+        };
+
         match (timeout, deadline) {
             (Some(_), Some(dl)) => {
                 let now = Instant::now();
                 if now >= dl {
+                    drop(waiter_guard);
+                    baton_pass_on_exit(ran_any_task);
                     return WaitOutcome::TimedOut;
                 }
                 thread::park_timeout(dl.saturating_duration_since(now));
             }
             _ => thread::park(),
         }
+        drop(waiter_guard);
     }
 }
 
@@ -276,7 +307,13 @@ impl<R> Job<R> {
                         }
                     }
                 }
-                JobHandle::Blocking { rx, .. } => {
+                JobHandle::Blocking { rx, cancel } => {
+                    if timeout.is_none()
+                        && on_pool_thread()
+                        && let Some(_steal_guard) = StealDepthGuard::try_enter()
+                    {
+                        let _ran = cancel.try_run_self();
+                    }
                     match wait_future_with_stealing(rx, timeout, Some(&shared)) {
                         WaitOutcome::TimedOut => Err(JobError::Timeout),
                         WaitOutcome::Completed(res) => {

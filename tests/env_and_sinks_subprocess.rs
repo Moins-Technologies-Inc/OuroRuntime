@@ -38,8 +38,11 @@ fn env_precedence_warnings_sinks_and_tui_zero_stderr() {
     assert!(out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("OURO_LOG") && stderr.contains("bad=filter["),
-        "expected malformed OURO_LOG warning/notice:\n{stderr}"
+        stderr.contains("OURO_LOG")
+            && stderr.contains("bad=filter[")
+            && stderr.contains("source=\"env\"")
+            && stderr.contains("text=bad=filter["),
+        "expected malformed OURO_LOG warning/notice with CORE-010 fields (source=\"env\", text=...):\n{stderr}"
     );
     assert!(
         stderr.contains("OURO_MULTICORE") && stderr.contains("maybe"),

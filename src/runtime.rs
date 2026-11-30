@@ -310,8 +310,8 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
     if let Some((val, err_msg)) = bad_ouro_log {
         if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
             tracing::warn!(
-                env = "OURO_LOG",
-                value = %val,
+                source = "env",
+                text = %val,
                 error = %err_msg,
                 "malformed OURO_LOG ignored"
             );
