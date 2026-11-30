@@ -91,7 +91,7 @@ pub fn exec() -> Result<Exec, ExecError> {
 /// Handle to the single shared OuroCore executor.
 #[derive(Clone)]
 pub struct Exec {
-    inner: Arc<ExecInner>,
+    pub(crate) inner: Arc<ExecInner>,
 }
 
 impl Exec {
@@ -161,10 +161,11 @@ impl Exec {
             }
         }));
 
-        let shared_worker = Arc::clone(&shared);
-        drop(self.inner.handle.spawn_blocking(move || {
-            shared_worker.blocking_queue.run_worker_drain();
-        }));
+        if let Some(token) = shared.blocking_queue.try_reserve_worker() {
+            drop(self.inner.handle.spawn_blocking(move || {
+                token.run_worker_drain();
+            }));
+        }
 
         Job::from_blocking(name, rx, cancel, slot, shared)
     }
@@ -248,7 +249,9 @@ impl Exec {
     /// Registered long-lived runtime threads.
     #[must_use]
     pub fn threads(&self) -> Vec<ThreadInfo> {
-        vec![self.inner.shared.ouro_async_info.clone()]
+        let mut out = vec![self.inner.shared.ouro_async_info.clone()];
+        out.extend(self.inner.shared.dedicated_snapshot());
+        out
     }
 
     /// Current thread and CPU budget.
@@ -309,10 +312,11 @@ impl Exec {
             let _pool_guard = PoolThreadGuard::enter();
             f();
         }));
-        let shared_worker = Arc::clone(&shared);
-        drop(self.inner.handle.spawn_blocking(move || {
-            shared_worker.blocking_queue.run_worker_drain();
-        }));
+        if let Some(token) = shared.blocking_queue.try_reserve_worker() {
+            drop(self.inner.handle.spawn_blocking(move || {
+                token.run_worker_drain();
+            }));
+        }
     }
 
     /// Access the underlying Tokio runtime handle (for zbus/Iroh integration).
@@ -348,7 +352,7 @@ fn block_on_local_panic(caller: &'static Location<'static>, msg: &'static str) -
 }
 
 /// Zero-Box poll wrapper using `std::pin::pin!` + `poll_fn` (`D1-F3`).
-async fn run_with_poll_guard<F: Future>(
+pub(crate) async fn run_with_poll_guard<F: Future>(
     name: &'static str,
     shared: &ExecShared,
     log_panic: bool,

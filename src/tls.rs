@@ -18,6 +18,8 @@ thread_local! {
     static IN_RUNTIME_LOG: Cell<bool> = const { Cell::new(false) };
     /// Current inline blocking-task steal depth on this pool thread.
     static STEAL_DEPTH: Cell<usize> = const { Cell::new(0) };
+    /// True while executing an `Exec::cpu` job holding a `cpu_semaphore` permit.
+    static IN_CPU_JOB: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Returns `true` only on an async worker thread or while polling an `Exec`-wrapped future (R10).
@@ -34,6 +36,12 @@ pub fn on_async_worker() -> bool {
 #[must_use]
 pub(crate) fn on_pool_thread() -> bool {
     ON_POOL_THREAD.with(Cell::get)
+}
+
+/// Returns `true` if the current thread is executing an `Exec::cpu` job (holding a CPU permit).
+#[must_use]
+pub(crate) fn in_cpu_job() -> bool {
+    IN_CPU_JOB.with(Cell::get)
 }
 
 /// Returns `true` on any runtime thread: `ouro-async`, blocking/CPU pool thread, or active
@@ -82,6 +90,24 @@ impl PoolThreadGuard {
 impl Drop for PoolThreadGuard {
     fn drop(&mut self) {
         ASYNC_WORKER.with(|c| c.set(self.prev));
+    }
+}
+
+/// RAII guard setting `IN_CPU_JOB = true` while a thread holds a `cpu_semaphore` permit.
+pub(crate) struct CpuJobGuard {
+    prev: bool,
+}
+
+impl CpuJobGuard {
+    pub(crate) fn enter() -> Self {
+        let prev = IN_CPU_JOB.with(|c| c.replace(true));
+        Self { prev }
+    }
+}
+
+impl Drop for CpuJobGuard {
+    fn drop(&mut self) {
+        IN_CPU_JOB.with(|c| c.set(self.prev));
     }
 }
 

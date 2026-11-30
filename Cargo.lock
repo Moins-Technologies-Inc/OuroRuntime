@@ -219,6 +219,7 @@ dependencies = [
  "log",
  "ouro-config",
  "proptest",
+ "rustix",
  "serde",
  "thiserror",
  "tokio",

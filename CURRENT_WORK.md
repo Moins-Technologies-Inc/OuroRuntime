@@ -1,5 +1,5 @@
 # OuroRuntime: current work
 
-- Stream: `runtime-slice1b` (`feature/2-runtime-slice1b`, issue `#2`)
-- Scope: CORE-010 rev 6.6 Slice 1b (`Exec::serial`, `Serial<M>`, `SendError<M>`, `Batch<'_, M>`, `queue::{Coalescing, Producer, Item, Gone}`, `RecvError`)
-- Status: in progress
+- Stream: `runtime-slice2` (`feature/3-runtime-slice2`, issue `#3`)
+- Scope: CORE-010 rev 6.6 Slice 2 (timers, channels, Linux `watch_fd`, dedicated threads, `cpu`/`cpu_map`), reconciled with `origin/main` (Slice 1b `b19f959`)
+- Status: in progress (reconciled with Slice 1b; verifying full gate)

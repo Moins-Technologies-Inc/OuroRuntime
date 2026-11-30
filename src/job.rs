@@ -13,10 +13,13 @@ use tokio::sync::oneshot;
 use tokio::task::{JoinError, JoinHandle};
 
 use crate::blocking_pool::{BlockingCancelHandle, BlockingOutcome};
+use crate::cpu_queue::CpuCancelHandle;
 use crate::error::{self, Trace};
 use crate::errors::JobError;
 use crate::exec_shared::ExecShared;
-use crate::tls::{RuntimeLogGuard, StealDepthGuard, can_steal, on_async_worker, on_pool_thread};
+use crate::tls::{
+    RuntimeLogGuard, StealDepthGuard, can_steal, in_cpu_job, on_async_worker, on_pool_thread,
+};
 
 struct ThreadWaker(Thread);
 
@@ -46,33 +49,65 @@ pub(crate) fn wait_future_with_stealing<F: Future + Unpin>(
     let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
     let mut cx = Context::from_waker(&waker);
     let mut pending_baton = false;
+    let mut pending_cpu_baton = false;
 
-    let baton_pass_on_exit = |pending: bool| {
-        if pending
-            && let Some(sh) = shared
-            && sh.blocking_queue.blocking_queued.load(Ordering::SeqCst) > 0
-        {
-            sh.blocking_queue.wake_one_waiter();
+    let baton_pass_on_exit = |pending: bool, pending_cpu: bool| {
+        if let Some(sh) = shared {
+            if pending && sh.blocking_queue.blocking_queued.load(Ordering::SeqCst) > 0 {
+                sh.blocking_queue.wake_one_waiter();
+            }
+            if pending_cpu && sh.cpu_queue.cpu_queued.load(Ordering::SeqCst) > 0 {
+                sh.cpu_queue.wake_one_waiter();
+            }
         }
     };
 
     loop {
         if let Poll::Ready(res) = Pin::new(&mut fut).poll(&mut cx) {
-            baton_pass_on_exit(pending_baton);
+            baton_pass_on_exit(pending_baton, pending_cpu_baton);
             return WaitOutcome::Completed(res);
         }
         if let Some(d) = timeout
             && d.is_zero()
         {
-            baton_pass_on_exit(pending_baton);
+            baton_pass_on_exit(pending_baton, pending_cpu_baton);
             return WaitOutcome::TimedOut;
         }
         if let Some(dl) = deadline
             && Instant::now() >= dl
         {
-            baton_pass_on_exit(pending_baton);
+            baton_pass_on_exit(pending_baton, pending_cpu_baton);
             return WaitOutcome::TimedOut;
         }
+
+        let cpu_waiter_guard = if in_cpu_job()
+            && can_steal()
+            && let Some(sh) = shared
+        {
+            if sh.cpu_queue.cpu_queued.load(Ordering::SeqCst) > 0
+                && let Some(_steal_guard) = StealDepthGuard::try_enter()
+            {
+                let ran = sh.cpu_queue.try_run_one();
+                pending_cpu_baton = false;
+                if ran {
+                    continue;
+                }
+            }
+            let guard = sh.cpu_queue.register_cpu_waiter(thread::current());
+            if sh.cpu_queue.cpu_queued.load(Ordering::SeqCst) > 0
+                && let Some(_steal_guard) = StealDepthGuard::try_enter()
+            {
+                let ran = sh.cpu_queue.try_run_one();
+                if ran {
+                    pending_cpu_baton = guard.disarm_after_park();
+                    continue;
+                }
+                pending_cpu_baton = false;
+            }
+            Some(guard)
+        } else {
+            None
+        };
 
         let mut cap_park_1ms = false;
         let waiter_guard = if on_pool_thread()
@@ -85,6 +120,9 @@ pub(crate) fn wait_future_with_stealing<F: Future + Unpin>(
                 let ran = sh.blocking_queue.try_run_one();
                 pending_baton = false;
                 if ran {
+                    if let Some(cguard) = cpu_waiter_guard {
+                        pending_cpu_baton |= cguard.disarm_after_park();
+                    }
                     continue;
                 }
             }
@@ -94,6 +132,9 @@ pub(crate) fn wait_future_with_stealing<F: Future + Unpin>(
                     let ran = sh.blocking_queue.try_run_one();
                     if ran {
                         pending_baton = guard.disarm_after_park();
+                        if let Some(cguard) = cpu_waiter_guard {
+                            pending_cpu_baton |= cguard.disarm_after_park();
+                        }
                         continue;
                     }
                     pending_baton = false;
@@ -115,7 +156,10 @@ pub(crate) fn wait_future_with_stealing<F: Future + Unpin>(
                     if let Some(guard) = waiter_guard {
                         pending_baton |= guard.disarm_after_park();
                     }
-                    baton_pass_on_exit(pending_baton);
+                    if let Some(cguard) = cpu_waiter_guard {
+                        pending_cpu_baton |= cguard.disarm_after_park();
+                    }
+                    baton_pass_on_exit(pending_baton, pending_cpu_baton);
                     return WaitOutcome::TimedOut;
                 }
                 let remaining = dl.saturating_duration_since(now);
@@ -131,6 +175,9 @@ pub(crate) fn wait_future_with_stealing<F: Future + Unpin>(
         }
         if let Some(guard) = waiter_guard {
             pending_baton |= guard.disarm_after_park();
+        }
+        if let Some(cguard) = cpu_waiter_guard {
+            pending_cpu_baton |= cguard.disarm_after_park();
         }
     }
 }
@@ -220,6 +267,15 @@ pub(crate) enum JobHandle {
         rx: oneshot::Receiver<BlockingOutcome>,
         cancel: Arc<BlockingCancelHandle>,
     },
+    Cpu {
+        rx: oneshot::Receiver<BlockingOutcome>,
+        cancel: Arc<CpuCancelHandle>,
+    },
+    CpuMap {
+        rx: oneshot::Receiver<BlockingOutcome>,
+        chunk_cancels: Vec<Arc<CpuCancelHandle>>,
+        abort: tokio::task::AbortHandle,
+    },
 }
 
 pub(crate) enum JobInner<R> {
@@ -271,6 +327,47 @@ impl<R> Job<R> {
         Self {
             inner: JobInner::Live {
                 handle: JobHandle::Blocking { rx, cancel },
+                slot,
+                explicit_abort: Arc::new(AtomicBool::new(false)),
+                shared,
+            },
+            name,
+        }
+    }
+
+    pub(crate) fn from_cpu(
+        name: &'static str,
+        rx: oneshot::Receiver<BlockingOutcome>,
+        cancel: Arc<CpuCancelHandle>,
+        slot: Arc<ReportSlot<R>>,
+        shared: Arc<ExecShared>,
+    ) -> Self {
+        Self {
+            inner: JobInner::Live {
+                handle: JobHandle::Cpu { rx, cancel },
+                slot,
+                explicit_abort: Arc::new(AtomicBool::new(false)),
+                shared,
+            },
+            name,
+        }
+    }
+
+    pub(crate) fn from_cpu_map(
+        name: &'static str,
+        rx: oneshot::Receiver<BlockingOutcome>,
+        chunk_cancels: Vec<Arc<CpuCancelHandle>>,
+        abort: tokio::task::AbortHandle,
+        slot: Arc<ReportSlot<R>>,
+        shared: Arc<ExecShared>,
+    ) -> Self {
+        Self {
+            inner: JobInner::Live {
+                handle: JobHandle::CpuMap {
+                    rx,
+                    chunk_cancels,
+                    abort,
+                },
                 slot,
                 explicit_abort: Arc::new(AtomicBool::new(false)),
                 shared,
@@ -340,6 +437,28 @@ impl<R> Job<R> {
                         }
                     }
                 }
+                JobHandle::Cpu { rx, cancel } => {
+                    if timeout.is_none()
+                        && in_cpu_job()
+                        && let Some(_steal_guard) = StealDepthGuard::try_enter()
+                    {
+                        let _ran = cancel.try_run_self();
+                    }
+                    match wait_future_with_stealing(rx, timeout, Some(&shared)) {
+                        WaitOutcome::TimedOut => Err(JobError::Timeout),
+                        WaitOutcome::Completed(res) => {
+                            map_blocking_join(self.name, &explicit_abort, &slot, res)
+                        }
+                    }
+                }
+                JobHandle::CpuMap { rx, .. } => {
+                    match wait_future_with_stealing(rx, timeout, Some(&shared)) {
+                        WaitOutcome::TimedOut => Err(JobError::Timeout),
+                        WaitOutcome::Completed(res) => {
+                            map_blocking_join(self.name, &explicit_abort, &slot, res)
+                        }
+                    }
+                }
             },
         }
     }
@@ -358,6 +477,17 @@ impl<R> Job<R> {
             match handle {
                 JobHandle::Async(jh) => jh.abort(),
                 JobHandle::Blocking { cancel, .. } => cancel.cancel_if_unstarted(),
+                JobHandle::Cpu { cancel, .. } => cancel.cancel_if_unstarted(),
+                JobHandle::CpuMap {
+                    chunk_cancels,
+                    abort,
+                    ..
+                } => {
+                    abort.abort();
+                    for cancel in chunk_cancels {
+                        cancel.cancel_if_unstarted();
+                    }
+                }
             }
         }
     }
@@ -414,7 +544,9 @@ impl<R> Future for JobFuture<R> {
                         Poll::Ready(map_async_join(name, explicit_abort, slot, res))
                     }
                 },
-                JobHandle::Blocking { rx, .. } => match Pin::new(rx).poll(cx) {
+                JobHandle::Blocking { rx, .. }
+                | JobHandle::Cpu { rx, .. }
+                | JobHandle::CpuMap { rx, .. } => match Pin::new(rx).poll(cx) {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(res) => {
                         Poll::Ready(map_blocking_join(name, explicit_abort, slot, res))
