@@ -5,24 +5,40 @@ use core::num::NonZeroUsize;
 use core::panic::Location;
 use core::pin::pin;
 use core::task::Poll;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
-#[cfg(debug_assertions)]
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 #[cfg(debug_assertions)]
 use std::time::Instant;
 
+use tokio::sync::oneshot;
+
+use crate::blocking_pool::BlockingOutcome;
 use crate::error::Trace;
 use crate::errors::{ExecError, RunError};
-use crate::exec_state::{self, AdmissionPermit, BolPermit, ExecInner, ExecShared};
-use crate::job::{WaitOutcome, wait_join_handle};
+use crate::exec_shared::{AdmissionPermit, BolPermit, ExecInner, ExecShared};
+use crate::exec_state;
+use crate::job::{ReportSlot, WaitOutcome, wait_future_with_stealing};
 use crate::runtime;
-use crate::tls::{AsyncWorkerGuard, PoolThreadGuard};
+use crate::tls::{AsyncWorkerGuard, PoolThreadGuard, RuntimeLogGuard};
 
 pub use crate::job::{Job, JobFuture};
 pub use crate::tls::on_async_worker;
 
 /// Thread budget summary for the process executor.
+///
+/// ```
+/// use core::num::NonZeroUsize;
+/// use ouro_runtime::ThreadBudget;
+///
+/// let budget = ThreadBudget {
+///     parallel: false,
+///     cpu_ceiling: NonZeroUsize::MIN,
+///     async_workers: NonZeroUsize::MIN,
+/// };
+/// assert!(!budget.parallel);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThreadBudget {
     /// Whether parallel CPU execution is active (`multicore` feature + config).
@@ -34,6 +50,16 @@ pub struct ThreadBudget {
 }
 
 /// Registered long-lived thread entry returned by [`Exec::threads`].
+///
+/// ```
+/// use ouro_runtime::ThreadInfo;
+///
+/// let info = ThreadInfo {
+///     name: "ouro-async".to_owned(),
+///     role: "async",
+/// };
+/// assert_eq!(info.role, "async");
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadInfo {
     /// Thread name (`ouro-async`, `ouro-proc`, `ouro-<name>`).
@@ -78,12 +104,14 @@ impl Exec {
             return Job::shutting_down(name);
         };
         let shared = Arc::clone(&self.inner.shared);
-        let rt_handle = self.inner.handle.clone();
+        let slot = ReportSlot::new();
+        let slot_task = Arc::clone(&slot);
         let jh = self.inner.handle.spawn(async move {
             let _permit = permit;
-            run_with_poll_guard(name, &shared, fut).await
+            let val = run_with_poll_guard(name, &shared, true, fut).await;
+            slot_task.deliver(val);
         });
-        Job::from_handle(name, jh, rt_handle, Arc::clone(&self.inner.shared))
+        Job::from_async(name, jh, slot, Arc::clone(&self.inner.shared))
     }
 
     /// Run a blocking closure on the elastic blocking pool. May block synchronously (R10).
@@ -95,13 +123,45 @@ impl Exec {
         let Some(permit) = AdmissionPermit::try_acquire(&self.inner.shared) else {
             return Job::shutting_down(name);
         };
-        let rt_handle = self.inner.handle.clone();
-        let jh = self.inner.handle.spawn_blocking(move || {
+        let shared = Arc::clone(&self.inner.shared);
+        let slot = ReportSlot::new();
+        let slot_task = Arc::clone(&slot);
+        let (tx, rx) = oneshot::channel();
+
+        let shared_work = Arc::clone(&shared);
+        let cancel = shared.blocking_queue.enqueue(Box::new(move || {
             let _permit = permit;
             let _pool_guard = PoolThreadGuard::enter();
-            f()
-        });
-        Job::from_handle(name, jh, rt_handle, Arc::clone(&self.inner.shared))
+            match catch_unwind(AssertUnwindSafe(f)) {
+                Ok(val) => {
+                    slot_task.deliver(val);
+                    match tx.send(BlockingOutcome::Completed) {
+                        Ok(()) | Err(_) => {}
+                    }
+                }
+                Err(_) => {
+                    shared_work.tasks_panicked.fetch_add(1, Ordering::AcqRel);
+                    if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
+                        tracing::error!(
+                            job = name,
+                            kind = "blocking",
+                            reason = "panic",
+                            "job panicked"
+                        );
+                    }
+                    match tx.send(BlockingOutcome::Panicked) {
+                        Ok(()) | Err(_) => {}
+                    }
+                }
+            }
+        }));
+
+        let shared_worker = Arc::clone(&shared);
+        drop(self.inner.handle.spawn_blocking(move || {
+            shared_worker.blocking_queue.try_run_one();
+        }));
+
+        Job::from_blocking(name, rx, cancel, slot, shared)
     }
 
     /// Synchronously run `fut` on the executor up to `deadline`.
@@ -114,7 +174,9 @@ impl Exec {
     ) -> Result<R, RunError> {
         if on_async_worker() {
             let trace = Trace::capture();
-            tracing::error!("reentrant Exec::run on async worker");
+            if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
+                tracing::error!("reentrant Exec::run on async worker");
+            }
             return Err(RunError::Reentrant { trace });
         }
         let Some(permit) = AdmissionPermit::try_acquire(&self.inner.shared) else {
@@ -124,7 +186,7 @@ impl Exec {
         let shared = Arc::clone(&self.inner.shared);
         let jh = self.inner.handle.spawn(async move {
             let _permit = permit;
-            let guarded = run_with_poll_guard("exec.run", &shared, fut);
+            let guarded = run_with_poll_guard("exec.run", &shared, true, fut);
             if tokio::time::Instant::now().checked_add(deadline).is_some() {
                 tokio::time::timeout(deadline, guarded).await
             } else {
@@ -132,22 +194,14 @@ impl Exec {
             }
         });
 
-        match wait_join_handle(jh, None) {
+        match wait_future_with_stealing(jh, None, Some(&self.inner.shared)) {
             WaitOutcome::TimedOut => Err(RunError::Timeout),
             WaitOutcome::Completed(Ok(Ok(val))) => Ok(val),
             WaitOutcome::Completed(Ok(Err(_elapsed))) => Err(RunError::Timeout),
-            WaitOutcome::Completed(Err(err)) if err.is_panic() => {
-                tracing::error!(
-                    job = "exec.run",
-                    kind = "async",
-                    reason = "panic",
-                    "run task panicked"
-                );
-                Err(RunError::Panicked {
-                    name: "exec.run",
-                    trace: Trace::capture(),
-                })
-            }
+            WaitOutcome::Completed(Err(err)) if err.is_panic() => Err(RunError::Panicked {
+                name: "exec.run",
+                trace: Trace::capture(),
+            }),
             WaitOutcome::Completed(Err(_)) => Err(RunError::ShuttingDown),
         }
     }
@@ -172,10 +226,10 @@ impl Exec {
             );
         };
         let shared = Arc::clone(&self.inner.shared);
-        let out = self
-            .inner
-            .handle
-            .block_on(run_with_poll_guard("block_on_local", &shared, fut));
+        let out =
+            self.inner
+                .handle
+                .block_on(run_with_poll_guard("block_on_local", &shared, false, fut));
         drop(bol_permit);
         out
     }
@@ -218,6 +272,7 @@ fn block_on_local_panic(caller: &'static Location<'static>, msg: &'static str) -
 async fn run_with_poll_guard<F: Future>(
     name: &'static str,
     shared: &ExecShared,
+    log_panic: bool,
     fut: F,
 ) -> F::Output {
     let mut fut = pin!(fut);
@@ -225,17 +280,35 @@ async fn run_with_poll_guard<F: Future>(
         let _guard = AsyncWorkerGuard::enter();
         #[cfg(debug_assertions)]
         let start = Instant::now();
-        let res = fut.as_mut().poll(cx);
+        let res = if log_panic {
+            match catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(cx))) {
+                Ok(poll) => poll,
+                Err(payload) => {
+                    shared.tasks_panicked.fetch_add(1, Ordering::AcqRel);
+                    if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
+                        tracing::error!(
+                            job = name,
+                            kind = "async",
+                            reason = "panic",
+                            "job panicked"
+                        );
+                    }
+                    resume_unwind(payload);
+                }
+            }
+        } else {
+            fut.as_mut().poll(cx)
+        };
         #[cfg(debug_assertions)]
         {
             let warn_ms = shared.slow_poll_warn_ms.load(Ordering::Relaxed);
             let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
-            if elapsed_us >= warn_ms.saturating_mul(1_000) {
+            if elapsed_us >= warn_ms.saturating_mul(1_000)
+                && let Some(_log_guard) = RuntimeLogGuard::try_enter()
+            {
                 tracing::warn!(job = name, elapsed_us, "slow future poll");
             }
         }
-        #[cfg(not(debug_assertions))]
-        let _ = (name, shared);
         match res {
             Poll::Ready(v) => Poll::Ready(v),
             Poll::Pending => Poll::Pending,

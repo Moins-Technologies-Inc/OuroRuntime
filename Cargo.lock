@@ -151,7 +151,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 [[package]]
 name = "ouro-config"
 version = "0.1.0"
-source = "git+ssh://git@github.com/Moins-Technologies-Inc/OuroConfig.git?rev=3140c3001180e8e579a3dc7a201f58ed42eb1c33#3140c3001180e8e579a3dc7a201f58ed42eb1c33"
+source = "git+ssh://git@github.com/Moins-Technologies-Inc/OuroConfig.git?rev=56af027ce2600c2c10515a8d03f1884b21b2b2ac#56af027ce2600c2c10515a8d03f1884b21b2b2ac"
 dependencies = [
  "rustix",
  "serde",

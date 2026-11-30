@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Process runtime for OuroCore: tracing setup, shared executor, and error discipline"
 edition = "2024"
 rust-version = "1.100"
-license = "LicenseRef-Proprietary"
+license = "LicenseRef-FCL-1.0"
 publish = false
 
 [lib]
@@ -18,7 +18,7 @@ error-trace = []
 
 [dependencies]
 log = { version = "0.4.29", default-features = false, features = ["std"] }
-ouro-config = { git = "ssh://git@github.com/Moins-Technologies-Inc/OuroConfig.git", rev = "3140c3001180e8e579a3dc7a201f58ed42eb1c33", default-features = false, features = ["store", "fs"] }
+ouro-config = { git = "ssh://git@github.com/Moins-Technologies-Inc/OuroConfig.git", rev = "56af027ce2600c2c10515a8d03f1884b21b2b2ac", default-features = false, features = ["store", "fs"] }
 serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
 thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
 tokio = { version = "1.50", default-features = false, features = ["rt", "net", "time", "sync"] }

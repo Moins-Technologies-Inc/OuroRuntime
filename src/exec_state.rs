@@ -1,196 +1,17 @@
 //! Process-global executor lifecycle (`L1` state machine, `L2` driver join, `L6` drain condvar).
 
-use core::num::NonZeroUsize;
 use core::panic::Location;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
-use std::thread::{self, JoinHandle as StdJoinHandle, ThreadId};
+use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
-
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, watch};
 
 use crate::config::RuntimeConfig;
 use crate::error::Trace;
 use crate::errors::ExecError;
-use crate::exec::{ThreadBudget, ThreadInfo};
+use crate::exec_shared::{ExecInner, ExecShared, SEMAPHORE_CAP};
 use crate::runtime::ShutdownReport;
-use crate::tls::{self, AsyncWorkerGuard, ShutdownLogGuard};
-
-pub(crate) const SEMAPHORE_CAP: usize = Semaphore::MAX_PERMITS;
-
-pub(crate) struct ExecShared {
-    pub(crate) bol_admission: Arc<Semaphore>,
-    pub(crate) admission: Arc<Semaphore>,
-    pub(crate) drain_done: Arc<(Mutex<bool>, Condvar)>,
-    pub(crate) shutdown_tx: watch::Sender<bool>,
-    pub(crate) bol_drained_tx: watch::Sender<bool>,
-    pub(crate) ouro_async_info: ThreadInfo,
-    pub(crate) slow_poll_warn_ms: AtomicU64,
-    pub(crate) shutdown_timeout_ms: AtomicU64,
-    pub(crate) cpu_ceiling: AtomicUsize,
-    pub(crate) parallel: AtomicBool,
-    pub(crate) tasks_live: AtomicUsize,
-    pub(crate) pool_threads: AtomicUsize,
-}
-
-impl ExecShared {
-    fn new(cfg: &RuntimeConfig) -> (Self, watch::Receiver<bool>, watch::Receiver<bool>) {
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let (bol_drained_tx, bol_drained_rx) = watch::channel(false);
-        let shared = Self {
-            bol_admission: Arc::new(Semaphore::new(SEMAPHORE_CAP)),
-            admission: Arc::new(Semaphore::new(SEMAPHORE_CAP)),
-            drain_done: Arc::new((Mutex::new(false), Condvar::new())),
-            shutdown_tx,
-            bol_drained_tx,
-            ouro_async_info: ThreadInfo {
-                name: "ouro-async".to_owned(),
-                role: "async",
-            },
-            slow_poll_warn_ms: AtomicU64::new(u64::from(*cfg.slow_poll_warn_ms())),
-            shutdown_timeout_ms: AtomicU64::new(u64::from(*cfg.shutdown_timeout_ms())),
-            cpu_ceiling: AtomicUsize::new(1),
-            parallel: AtomicBool::new(false),
-            tasks_live: AtomicUsize::new(0),
-            pool_threads: AtomicUsize::new(0),
-        };
-        (shared, shutdown_rx, bol_drained_rx)
-    }
-
-    pub(crate) fn close_and_signal(&self) {
-        self.bol_admission.close();
-        self.admission.close();
-        let _prev = self.shutdown_tx.send_replace(true);
-        if self.bol_admission.available_permits() == SEMAPHORE_CAP {
-            let _prev = self.bol_drained_tx.send_replace(true);
-        }
-        if self.admission.available_permits() == SEMAPHORE_CAP {
-            notify_drain_done(&self.drain_done);
-        }
-    }
-
-    pub(crate) fn live_count(&self) -> usize {
-        let bol_live = SEMAPHORE_CAP.saturating_sub(self.bol_admission.available_permits());
-        let adm_live = SEMAPHORE_CAP.saturating_sub(self.admission.available_permits());
-        bol_live.saturating_add(adm_live)
-    }
-
-    pub(crate) fn apply_hot_config(&self, cfg: &RuntimeConfig) {
-        self.slow_poll_warn_ms
-            .store(u64::from(*cfg.slow_poll_warn_ms()), Ordering::Release);
-        self.shutdown_timeout_ms
-            .store(u64::from(*cfg.shutdown_timeout_ms()), Ordering::Release);
-    }
-
-    pub(crate) fn budget(&self) -> ThreadBudget {
-        let ceiling = self.cpu_ceiling.load(Ordering::Acquire).max(1);
-        ThreadBudget {
-            parallel: self.parallel.load(Ordering::Acquire),
-            cpu_ceiling: NonZeroUsize::new(ceiling).unwrap_or(NonZeroUsize::MIN),
-            async_workers: NonZeroUsize::MIN,
-        }
-    }
-}
-
-pub(crate) struct ExecInner {
-    pub(crate) handle: tokio::runtime::Handle,
-    pub(crate) shared: Arc<ExecShared>,
-    driver_join: Mutex<Option<StdJoinHandle<ShutdownReport>>>,
-}
-
-impl ExecInner {
-    fn take_driver(&self) -> Option<StdJoinHandle<ShutdownReport>> {
-        let mut guard = self
-            .driver_join
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.take()
-    }
-}
-
-fn notify_drain_done(pair: &(Mutex<bool>, Condvar)) {
-    let mut done = pair
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *done = true;
-    pair.1.notify_all();
-}
-
-/// Admission permit for `async_spawn`, `blocking`, `run`, and `detach_report`.
-pub(crate) struct AdmissionPermit {
-    permit: Option<OwnedSemaphorePermit>,
-    shared: Arc<ExecShared>,
-}
-
-impl AdmissionPermit {
-    pub(crate) fn try_acquire(shared: &Arc<ExecShared>) -> Option<Self> {
-        match Arc::clone(&shared.admission).try_acquire_owned() {
-            Ok(permit) => {
-                shared.tasks_live.fetch_add(1, Ordering::AcqRel);
-                Some(Self {
-                    permit: Some(permit),
-                    shared: Arc::clone(shared),
-                })
-            }
-            Err(TryAcquireError::Closed) => None,
-            Err(TryAcquireError::NoPermits) => {
-                tracing::error!("admission semaphore unexpectedly exhausted; failing closed");
-                None
-            }
-        }
-    }
-}
-
-impl Drop for AdmissionPermit {
-    fn drop(&mut self) {
-        drop(self.permit.take());
-        self.shared.tasks_live.fetch_sub(1, Ordering::AcqRel);
-        if self.shared.admission.is_closed()
-            && self.shared.admission.available_permits() == SEMAPHORE_CAP
-        {
-            notify_drain_done(&self.shared.drain_done);
-        }
-    }
-}
-
-/// Admission permit for `block_on_local`. Arms `BOL_DEPTH` strictly after admission succeeds
-/// and decrements it strictly after releasing the permit and signalling `bol_drained_tx`.
-pub(crate) struct BolPermit {
-    permit: Option<OwnedSemaphorePermit>,
-    shared: Arc<ExecShared>,
-}
-
-impl BolPermit {
-    pub(crate) fn try_acquire(shared: &Arc<ExecShared>) -> Option<Self> {
-        match Arc::clone(&shared.bol_admission).try_acquire_owned() {
-            Ok(permit) => {
-                tls::increment_bol_depth();
-                Some(Self {
-                    permit: Some(permit),
-                    shared: Arc::clone(shared),
-                })
-            }
-            Err(TryAcquireError::Closed) => None,
-            Err(TryAcquireError::NoPermits) => {
-                tracing::error!("bol_admission semaphore unexpectedly exhausted; failing closed");
-                None
-            }
-        }
-    }
-}
-
-impl Drop for BolPermit {
-    fn drop(&mut self) {
-        drop(self.permit.take());
-        if self.shared.bol_admission.is_closed()
-            && self.shared.bol_admission.available_permits() == SEMAPHORE_CAP
-        {
-            let _prev = self.shared.bol_drained_tx.send_replace(true);
-        }
-        tls::decrement_bol_depth();
-    }
-}
+use crate::tls::{self, AsyncWorkerGuard, RuntimeLogGuard};
 
 enum ExecState {
     NotBuilt,
@@ -254,6 +75,45 @@ impl Drop for BuildGuard {
             }
             s.cv.notify_all();
         }
+    }
+}
+
+/// Ensures `ExecState::ShutDown` is published and waiters notified even if something unwinds
+/// after `take_driver()` succeeds (B5).
+struct PublishReportGuard {
+    published: bool,
+    shared: Arc<ExecShared>,
+}
+
+impl PublishReportGuard {
+    fn new(shared: Arc<ExecShared>) -> Self {
+        Self {
+            published: false,
+            shared,
+        }
+    }
+
+    fn mark_published(&mut self) {
+        self.published = true;
+    }
+}
+
+impl Drop for PublishReportGuard {
+    fn drop(&mut self) {
+        if self.published {
+            return;
+        }
+        let s = slot();
+        let fallback = ShutdownReport {
+            timed_out: true,
+            live_jobs: self.shared.live_count().max(1),
+        };
+        let mut st = s
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *st = ExecState::ShutDown(fallback);
+        s.cv.notify_all();
     }
 }
 
@@ -358,14 +218,16 @@ pub(crate) fn get_or_build_exec(cfg: &RuntimeConfig) -> Result<Arc<ExecInner>, E
         return Err(ExecError::ShuttingDown);
     }
 
-    tracing::info!(
-        flavor = "current_thread",
-        async_workers = 1usize,
-        blocking_max = *cfg.blocking_max(),
-        keepalive_ms = *cfg.keepalive_ms(),
-        elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX),
-        "executor started"
-    );
+    if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
+        tracing::info!(
+            flavor = "current_thread",
+            async_workers = 1usize,
+            blocking_max = *cfg.blocking_max(),
+            keepalive_ms = *cfg.keepalive_ms(),
+            elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX),
+            "executor started"
+        );
+    }
 
     Ok(built)
 }
@@ -375,7 +237,8 @@ fn build_driver(cfg: &RuntimeConfig) -> Result<Arc<ExecInner>, ExecError> {
     let shared = Arc::new(shared);
     let shared_for_driver = Arc::clone(&shared);
 
-    let blocking_max = usize::from(*cfg.blocking_max()).saturating_add(1);
+    // Strictly enforce `max_blocking_threads(blocking_max)` (B1).
+    let blocking_max = usize::from(*cfg.blocking_max());
     let keepalive = Duration::from_millis(u64::from(*cfg.keepalive_ms()));
     let (ready_tx, ready_rx) =
         mpsc::sync_channel::<Result<tokio::runtime::Handle, std::io::Error>>(1);
@@ -403,17 +266,21 @@ fn build_driver(cfg: &RuntimeConfig) -> Result<Arc<ExecInner>, ExecError> {
                     // Very first instruction before any tracing (E227 / CORE-010:62).
                     tls::mark_pool_thread();
                     shared_start.pool_threads.fetch_add(1, Ordering::AcqRel);
-                    tracing::debug!(
-                        thread = thread::current().name().unwrap_or("ouro-rt"),
-                        "pool thread started"
-                    );
+                    if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
+                        tracing::debug!(
+                            thread = thread::current().name().unwrap_or("ouro-rt"),
+                            "pool thread started"
+                        );
+                    }
                 })
                 .on_thread_stop(move || {
                     shared_stop.pool_threads.fetch_sub(1, Ordering::AcqRel);
-                    tracing::debug!(
-                        thread = thread::current().name().unwrap_or("ouro-rt"),
-                        "pool thread stopped"
-                    );
+                    if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
+                        tracing::debug!(
+                            thread = thread::current().name().unwrap_or("ouro-rt"),
+                            "pool thread stopped"
+                        );
+                    }
                 })
                 .build();
 
@@ -478,6 +345,9 @@ fn build_driver(cfg: &RuntimeConfig) -> Result<Arc<ExecInner>, ExecError> {
             };
             rt.shutdown_timeout(rem1);
 
+            // B2: cancel all unstarted queued blocking jobs so their permits drop and waiters wake.
+            shared_for_driver.blocking_queue.cancel_unstarted();
+
             // Phase 3: runtime-free leaf L6 condvar wait if budget remains and no bol_admission live
             let rem2 = if phase1_timed_out {
                 Duration::ZERO
@@ -528,11 +398,7 @@ fn build_driver(cfg: &RuntimeConfig) -> Result<Arc<ExecInner>, ExecError> {
         })?;
 
     match ready_rx.recv() {
-        Ok(Ok(handle)) => Ok(Arc::new(ExecInner {
-            handle,
-            shared,
-            driver_join: Mutex::new(Some(driver_jh)),
-        })),
+        Ok(Ok(handle)) => Ok(Arc::new(ExecInner::new(handle, shared, driver_jh))),
         Ok(Err(source)) => {
             drop(driver_jh.join());
             Err(ExecError::Build {
@@ -587,8 +453,7 @@ pub(crate) fn shutdown_process(caller: &'static Location<'static>) -> ShutdownRe
             1
         };
 
-        // Guard error log against re-entry (CORE-010:473).
-        if let Some(_guard) = ShutdownLogGuard::try_enter() {
+        if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
             tracing::error!(
                 role = "runtime_thread",
                 location = %caller,
@@ -660,31 +525,44 @@ pub(crate) fn shutdown_process(caller: &'static Location<'static>) -> ShutdownRe
 fn finish_external_shutdown(inner: Arc<ExecInner>) -> ShutdownReport {
     let s = slot();
     if let Some(driver_jh) = inner.take_driver() {
-        let report = match driver_jh.join() {
-            Ok(r) => r,
+        let mut publish_guard = PublishReportGuard::new(Arc::clone(&inner.shared));
+        let (report, driver_panicked) = match driver_jh.join() {
+            Ok(r) => (r, false),
             Err(_) => {
-                tracing::error!(
-                    role = "ouro-async",
-                    "ouro-async driver thread panicked during shutdown"
-                );
                 let live = inner.shared.live_count().max(1);
-                ShutdownReport {
-                    timed_out: true,
-                    live_jobs: live,
-                }
+                (
+                    ShutdownReport {
+                        timed_out: true,
+                        live_jobs: live,
+                    },
+                    true,
+                )
             }
         };
 
-        if report.timed_out {
+        // B5: publish ExecState::ShutDown(report) and wake all waiters BEFORE any tracing logs.
+        {
+            let mut st = s
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *st = ExecState::ShutDown(report);
+            s.cv.notify_all();
+        }
+        publish_guard.mark_published();
+
+        if driver_panicked && let Some(_log_guard) = RuntimeLogGuard::try_enter() {
+            tracing::error!(
+                role = "ouro-async",
+                "ouro-async driver thread panicked during shutdown"
+            );
+        }
+        if report.timed_out
+            && let Some(_log_guard) = RuntimeLogGuard::try_enter()
+        {
             tracing::warn!(live_jobs = report.live_jobs, "shutdown timeout");
         }
 
-        let mut st = s
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *st = ExecState::ShutDown(report);
-        s.cv.notify_all();
         report
     } else {
         // Another external thread owns L2 driver join; wait for immutable ShutDown(report).
@@ -700,5 +578,38 @@ fn finish_external_shutdown(inner: Arc<ExecInner>) -> ShutdownReport {
                 s.cv.wait(st)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn concurrent_external_shutdown_returns_identical_report() {
+        let cfg = RuntimeConfig::default();
+        let _inner = get_or_build_exec(&cfg).expect("build exec");
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                shutdown_process(Location::caller())
+            }));
+        }
+        let reports: Vec<ShutdownReport> = handles
+            .into_iter()
+            .map(|h| h.join().expect("shutdown thread"))
+            .collect();
+        for r in &reports[1..] {
+            assert_eq!(
+                *r, reports[0],
+                "all external shutdowns must return identical report"
+            );
+        }
+        assert!(!reports[0].timed_out);
+        assert_eq!(reports[0].live_jobs, 0);
     }
 }

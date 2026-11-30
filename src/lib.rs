@@ -6,10 +6,12 @@
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
+mod blocking_pool;
 mod config;
 pub mod error;
 mod errors;
 mod exec;
+mod exec_shared;
 mod exec_state;
 mod job;
 mod logging;
@@ -31,7 +33,9 @@ pub use errors::{
     ApplyError, ExecError, InitError, InvalidFilterError, JobError, ReloadError, RunError,
     SubscriberError,
 };
-pub use exec::{Exec, Job, JobFuture, ThreadBudget, ThreadInfo, exec, on_async_worker};
+#[doc(hidden)]
+pub use exec::JobFuture;
+pub use exec::{Exec, Job, ThreadBudget, ThreadInfo, exec, on_async_worker};
 pub use redacted::Redacted;
 pub use runtime::{AppInfo, AppKind, Applied, Runtime, ShutdownReport, init};
 

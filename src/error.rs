@@ -5,6 +5,7 @@ use std::error::Error;
 
 #[cfg(any(debug_assertions, feature = "error-trace"))]
 use crate::errors::{ApplyError, ExecError, InitError, JobError, RunError};
+use crate::tls::RuntimeLogGuard;
 #[cfg(not(any(debug_assertions, feature = "error-trace")))]
 use tracing_error as _;
 
@@ -129,6 +130,9 @@ fn extract_trace<'a>(err: &'a (dyn Error + 'static)) -> Option<&'a Trace> {
 /// error::report(&err);
 /// ```
 pub fn report(err: &(dyn Error + 'static)) {
+    let Some(_log_guard) = RuntimeLogGuard::try_enter() else {
+        return;
+    };
     let chain = format_chain(err);
     #[cfg(any(debug_assertions, feature = "error-trace"))]
     {
@@ -150,6 +154,9 @@ pub fn report(err: &(dyn Error + 'static)) {
 /// error::report_warn(&err);
 /// ```
 pub fn report_warn(err: &(dyn Error + 'static)) {
+    let Some(_log_guard) = RuntimeLogGuard::try_enter() else {
+        return;
+    };
     let chain = format_chain(err);
     #[cfg(any(debug_assertions, feature = "error-trace"))]
     {

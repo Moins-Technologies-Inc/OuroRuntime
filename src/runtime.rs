@@ -1,7 +1,7 @@
 //! Process initialisation (`init`), hot reload (`Runtime::apply`/`set_debug_filter`), and shutdown.
 
 use core::panic::Location;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use tracing_subscriber::filter::Targets;
@@ -17,9 +17,15 @@ use crate::logging::{
     TestCaptureLayer, build_fmt_layer, build_targets, max_log_level, parse_filter_str,
     resolve_sinks, validate_log_filters,
 };
-use crate::tls::PanicHookGuard;
+use crate::tls::{PanicHookGuard, RuntimeLogGuard};
 
 /// Kind of Ouro application, determining default sinks and env/debug-filter rules.
+///
+/// ```
+/// use ouro_runtime::AppKind;
+///
+/// assert_ne!(AppKind::Cli, AppKind::Tui);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppKind {
     /// Desktop GUI application.
@@ -37,6 +43,17 @@ pub enum AppKind {
 }
 
 /// Static metadata passed to [`init`].
+///
+/// ```
+/// use ouro_runtime::{AppInfo, AppKind};
+///
+/// let info = AppInfo {
+///     name: "demo",
+///     version: "0.1.0",
+///     kind: AppKind::Cli,
+/// };
+/// assert_eq!(info.name, "demo");
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppInfo {
     /// Short application identifier.
@@ -48,6 +65,14 @@ pub struct AppInfo {
 }
 
 /// Summary of keys changed by [`Runtime::apply`].
+///
+/// ```
+/// use ouro_runtime::Applied;
+///
+/// let applied = Applied::default();
+/// assert!(applied.changed.is_empty());
+/// assert!(applied.restart_required.is_empty());
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Applied {
     /// Hot-reloaded keys that took effect immediately.
@@ -57,6 +82,16 @@ pub struct Applied {
 }
 
 /// Report returned by [`Runtime::shutdown`].
+///
+/// ```
+/// use ouro_runtime::ShutdownReport;
+///
+/// let report = ShutdownReport {
+///     timed_out: false,
+///     live_jobs: 0,
+/// };
+/// assert!(!report.timed_out);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShutdownReport {
     /// `true` if live jobs remained when the shutdown budget expired (or on runtime-thread shutdown).
@@ -71,6 +106,30 @@ struct ProcessState {
 
 static INIT_STATE: AtomicU8 = AtomicU8::new(0);
 static PROCESS_STATE: OnceLock<ProcessState> = OnceLock::new();
+
+/// Unwind-safe guard for `INIT_STATE` transition `0 -> 1 -> 2` (m1).
+struct InitGuard {
+    committed: bool,
+}
+
+impl InitGuard {
+    fn new() -> Self {
+        Self { committed: false }
+    }
+
+    fn commit(&mut self) {
+        INIT_STATE.store(2, Ordering::Release);
+        self.committed = true;
+    }
+}
+
+impl Drop for InitGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            INIT_STATE.store(0, Ordering::Release);
+        }
+    }
+}
 
 pub(crate) fn current_runtime_config() -> Option<RuntimeConfig> {
     PROCESS_STATE.get().map(|ps| {
@@ -96,6 +155,7 @@ struct RuntimeInner {
     log_cfg: LogConfig,
     rt_cfg: RuntimeConfig,
     env_filter: Option<Targets>,
+    env_multicore: Option<bool>,
     debug_filter: Option<Targets>,
     filter_epoch: u64,
     applied_filter_epoch: u64,
@@ -110,6 +170,7 @@ type FmtReloadFn = Box<dyn Fn(&LogConfig, bool) -> Result<(), reload::Error> + S
 pub struct Runtime {
     app: AppInfo,
     stderr_enabled: bool,
+    multicore_warned: AtomicBool,
     inner: Mutex<RuntimeInner>,
     filter_reload: FilterReloadFn,
     fmt_reload: FmtReloadFn,
@@ -119,6 +180,20 @@ pub struct Runtime {
 /// Initialise the process-wide tracing subscriber, `log` bridge, panic hook, and runtime config.
 ///
 /// Must be called at most once per process; starts no threads.
+///
+/// ```
+/// use ouro_runtime::{AppInfo, AppKind, init};
+///
+/// let rt = init(AppInfo {
+///     name: "doctest-init",
+///     version: "0.1.0",
+///     kind: AppKind::Test,
+/// })
+/// .expect("init");
+/// let report = rt.shutdown();
+/// assert!(!report.timed_out);
+/// assert_eq!(report.live_jobs, 0);
+/// ```
 pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
     if INIT_STATE
         .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
@@ -128,23 +203,37 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
             trace: Trace::capture(),
         });
     }
+    let mut init_guard = InitGuard::new();
 
-    let mut log_cfg = LogConfig::default();
+    let log_cfg = LogConfig::default();
     let mut rt_cfg = RuntimeConfig::default();
     let mut env_overrides: Vec<&'static str> = Vec::new();
     let mut env_filter: Option<Targets> = None;
+    let mut env_multicore: Option<bool> = None;
     let mut env_sinks: Option<String> = None;
     let mut test_log_env = false;
+    let mut bad_ouro_log: Option<(String, String)> = None;
+    let mut bad_ouro_multicore: Option<String> = None;
+    let mut ignored_sys_daemon_env: Vec<String> = Vec::new();
 
-    if app.kind != AppKind::SystemDaemon {
+    if app.kind == AppKind::SystemDaemon {
+        for (k, _) in std::env::vars_os() {
+            if let Some(name) = k.to_str()
+                && name.starts_with("OURO_")
+            {
+                ignored_sys_daemon_env.push(name.to_owned());
+            }
+        }
+        ignored_sys_daemon_env.sort();
+    } else {
         if let Ok(val) = std::env::var("OURO_LOG") {
             match parse_filter_str(&val) {
                 Ok(parsed) => {
                     env_filter = Some(parsed);
                     env_overrides.push("OURO_LOG");
                 }
-                Err(_) => {
-                    // Malformed OURO_LOG is ignored and warned once the subscriber is installed.
+                Err(err) => {
+                    bad_ouro_log = Some((val, err.to_string()));
                 }
             }
         }
@@ -155,10 +244,14 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
         if let Ok(val) = std::env::var("OURO_MULTICORE") {
             if val == "1" {
                 rt_cfg.set_multicore(true);
+                env_multicore = Some(true);
                 env_overrides.push("OURO_MULTICORE");
             } else if val == "0" {
                 rt_cfg.set_multicore(false);
+                env_multicore = Some(false);
                 env_overrides.push("OURO_MULTICORE");
+            } else {
+                bad_ouro_multicore = Some(val);
             }
         }
         if std::env::var("OURO_TEST_LOG").is_ok_and(|v| v == "1") {
@@ -194,7 +287,6 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
     };
 
     if let Err(err) = subscriber.try_init() {
-        INIT_STATE.store(0, Ordering::Release);
         return Err(InitError::Subscriber {
             source: SubscriberError::try_init(err),
             trace: Trace::capture(),
@@ -212,29 +304,72 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
     drop(PROCESS_STATE.set(ProcessState {
         runtime_cfg: Mutex::new(rt_cfg.clone()),
     }));
-    INIT_STATE.store(2, Ordering::Release);
+    init_guard.commit();
 
-    tracing::info!(
-        app = app.name,
-        version = app.version,
-        kind = ?app.kind,
-        level = log_cfg.level().as_str(),
-        multicore = *rt_cfg.multicore(),
-        cpu_ceiling = 1usize,
-        env_overrides = ?env_overrides,
-        "runtime initialised"
-    );
+    // Emit recorded init diagnostics right after try_init() (M1), guarded against re-entry (B3).
+    if let Some((val, err_msg)) = bad_ouro_log {
+        if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
+            tracing::warn!(
+                env = "OURO_LOG",
+                value = %val,
+                error = %err_msg,
+                "malformed OURO_LOG ignored"
+            );
+        }
+        if app.kind == AppKind::Cli {
+            eprintln!("ouro-runtime: ignoring malformed OURO_LOG={val:?}: {err_msg}");
+        }
+    }
+    if let Some(val) = bad_ouro_multicore
+        && let Some(_log_guard) = RuntimeLogGuard::try_enter()
+    {
+        tracing::warn!(
+            env = "OURO_MULTICORE",
+            value = %val,
+            "invalid OURO_MULTICORE ignored (expected 0 or 1)"
+        );
+    }
+    if !sinks.unimplemented.is_empty()
+        && let Some(_log_guard) = RuntimeLogGuard::try_enter()
+    {
+        tracing::warn!(
+            unimplemented_sinks = ?sinks.unimplemented,
+            fell_back_to_stderr = sinks.fell_back_to_stderr,
+            "requested log sink(s) not implemented in Slice 1a"
+        );
+    }
+    if !ignored_sys_daemon_env.is_empty()
+        && let Some(_log_guard) = RuntimeLogGuard::try_enter()
+    {
+        tracing::debug!(
+            ignored_env = ?ignored_sys_daemon_env,
+            "ignored OURO_* environment variables for SystemDaemon"
+        );
+    }
 
-    // Ensure log_cfg isn't flagged as needlessly mut when no future mutations occur.
-    let _ = &mut log_cfg;
+    if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
+        tracing::info!(
+            app = app.name,
+            version = app.version,
+            kind = ?app.kind,
+            sinks = ?sinks.active_names,
+            level = log_cfg.level().as_str(),
+            multicore = *rt_cfg.multicore(),
+            cpu_ceiling = 1usize,
+            env_overrides = ?env_overrides,
+            "runtime initialised"
+        );
+    }
 
     Ok(Runtime {
         app,
         stderr_enabled: sinks.stderr,
+        multicore_warned: AtomicBool::new(false),
         inner: Mutex::new(RuntimeInner {
             log_cfg,
             rt_cfg,
             env_filter,
+            env_multicore,
             debug_filter: None,
             filter_epoch: 0,
             applied_filter_epoch: 0,
@@ -250,7 +385,9 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
 fn install_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if let Some(_guard) = PanicHookGuard::try_enter() {
+        if let Some(_guard) = PanicHookGuard::try_enter()
+            && let Some(_log_guard) = RuntimeLogGuard::try_enter()
+        {
             let thread = std::thread::current();
             let thread_name = thread.name().unwrap_or("<unnamed>");
             let location = info
@@ -263,13 +400,17 @@ fn install_panic_hook() {
             } else {
                 "<non-string panic payload>".to_owned()
             };
-            tracing::error!(
-                target: "panic",
-                thread = thread_name,
-                location = %location,
-                payload = %payload,
-                "panic captured"
-            );
+            drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || {
+                    tracing::error!(
+                        target: "panic",
+                        thread = thread_name,
+                        location = %location,
+                        payload = %payload,
+                        "panic captured"
+                    );
+                },
+            )));
         }
         prev(info);
     }));
@@ -285,6 +426,7 @@ impl Runtime {
 
         let mut changed = Vec::new();
         let mut restart_required = Vec::new();
+        let effective_rt: RuntimeConfig;
 
         {
             let mut st = self
@@ -322,45 +464,84 @@ impl Runtime {
                 restart_required.push("log.file");
             }
 
-            if st.rt_cfg.multicore() != rt.multicore() {
+            // Respect OURO_MULTICORE env precedence if set at init.
+            let mut eff = rt.clone();
+            if let Some(mc) = st.env_multicore {
+                eff.set_multicore(mc);
+            }
+
+            // All 9 hot runtime keys (M2):
+            if st.rt_cfg.multicore() != eff.multicore() {
                 changed.push("runtime.multicore");
             }
-            if st.rt_cfg.shutdown_timeout_ms() != rt.shutdown_timeout_ms() {
+            if st.rt_cfg.parallel_min_items() != eff.parallel_min_items() {
+                changed.push("runtime.parallel_min_items");
+            }
+            if st.rt_cfg.shutdown_timeout_ms() != eff.shutdown_timeout_ms() {
                 changed.push("runtime.shutdown_timeout_ms");
             }
-            if st.rt_cfg.slow_poll_warn_ms() != rt.slow_poll_warn_ms() {
+            if st.rt_cfg.serial_restarts() != eff.serial_restarts() {
+                changed.push("runtime.serial_restarts");
+            }
+            if st.rt_cfg.exit_flush_ms() != eff.exit_flush_ms() {
+                changed.push("runtime.exit_flush_ms");
+            }
+            if st.rt_cfg.gpu_fault_limit() != eff.gpu_fault_limit() {
+                changed.push("runtime.gpu_fault_limit");
+            }
+            if st.rt_cfg.gpu_fault_window_s() != eff.gpu_fault_window_s() {
+                changed.push("runtime.gpu_fault_window_s");
+            }
+            if st.rt_cfg.idle_poll_floor_ms() != eff.idle_poll_floor_ms() {
+                changed.push("runtime.idle_poll_floor_ms");
+            }
+            if st.rt_cfg.slow_poll_warn_ms() != eff.slow_poll_warn_ms() {
                 changed.push("runtime.slow_poll_warn_ms");
             }
-            if st.rt_cfg.threads() != rt.threads() {
+
+            // All 5 restart runtime keys (M2):
+            if st.rt_cfg.threads() != eff.threads() {
                 restart_required.push("runtime.threads");
             }
-            if st.rt_cfg.async_workers() != rt.async_workers() {
+            if st.rt_cfg.async_workers() != eff.async_workers() {
                 restart_required.push("runtime.async_workers");
             }
-            if st.rt_cfg.blocking_max() != rt.blocking_max() {
+            if st.rt_cfg.blocking_max() != eff.blocking_max() {
                 restart_required.push("runtime.blocking_max");
             }
-            if st.rt_cfg.keepalive_ms() != rt.keepalive_ms() {
+            if st.rt_cfg.keepalive_ms() != eff.keepalive_ms() {
                 restart_required.push("runtime.keepalive_ms");
+            }
+            if st.rt_cfg.worker_ready_ms() != eff.worker_ready_ms() {
+                restart_required.push("runtime.worker_ready_ms");
             }
 
             st.log_cfg = log.clone();
-            st.rt_cfg = rt.clone();
+            st.rt_cfg = eff.clone();
+            effective_rt = eff;
         }
 
         // Converge outside Runtime::inner lock (D2B-F4).
         self.converge_filters()?;
         self.converge_fmt()?;
-        update_process_runtime_config(rt);
+        update_process_runtime_config(&effective_rt);
 
-        if *rt.multicore() || *rt.async_workers() > 1 {
+        if (*effective_rt.multicore() || *effective_rt.async_workers() > 1)
+            && self
+                .multicore_warned
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            && let Some(_log_guard) = RuntimeLogGuard::try_enter()
+        {
             tracing::warn!(
                 reason = "feature_off",
                 "multicore requested but unavailable"
             );
         }
 
-        if !changed.is_empty() {
+        if !changed.is_empty()
+            && let Some(_log_guard) = RuntimeLogGuard::try_enter()
+        {
             tracing::info!(
                 changed = ?changed,
                 log_max_level = %log::max_level(),

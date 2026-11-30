@@ -19,10 +19,19 @@ use crate::runtime::AppKind;
 pub(crate) type BoxedFmtLayer<S> = Box<dyn Layer<S> + Send + Sync>;
 
 /// Resolved sink selection for Slice 1a (stderr + test-capture; journald/file land in Slice 4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedSinks {
     pub(crate) stderr: bool,
     pub(crate) test_capture: bool,
+    pub(crate) active_names: Vec<&'static str>,
+    pub(crate) unimplemented: Vec<&'static str>,
+    pub(crate) fell_back_to_stderr: bool,
+}
+
+fn push_unique(vec: &mut Vec<&'static str>, item: &'static str) {
+    if !vec.contains(&item) {
+        vec.push(item);
+    }
 }
 
 pub(crate) fn resolve_sinks(
@@ -32,45 +41,88 @@ pub(crate) fn resolve_sinks(
     test_log_env: bool,
 ) -> ResolvedSinks {
     if kind == AppKind::Test {
+        let mut active_names = vec!["test_capture"];
+        if test_log_env {
+            active_names.push("stderr");
+        }
         return ResolvedSinks {
             stderr: test_log_env,
             test_capture: true,
+            active_names,
+            unimplemented: Vec::new(),
+            fell_back_to_stderr: false,
         };
     }
     if kind == AppKind::Tui {
         return ResolvedSinks {
             stderr: false,
             test_capture: false,
-        };
-    }
-
-    if let Some(raw) = env_sinks {
-        let has_stderr = raw.split(',').any(|s| {
-            s.trim().eq_ignore_ascii_case("stderr") || s.trim().eq_ignore_ascii_case("auto")
-        });
-        return ResolvedSinks {
-            stderr: has_stderr,
-            test_capture: false,
+            active_names: Vec::new(),
+            unimplemented: Vec::new(),
+            fell_back_to_stderr: false,
         };
     }
 
     let mut stderr = false;
-    for sink in &cfg.sinks().0 {
-        match sink {
-            SinkKind::Auto => {
+    let mut unimplemented = Vec::new();
+
+    if let Some(raw) = env_sinks {
+        for part in raw.split(',') {
+            let token = part.trim();
+            if token.eq_ignore_ascii_case("stderr") {
+                stderr = true;
+            } else if token.eq_ignore_ascii_case("auto") {
                 if matches!(kind, AppKind::Gui | AppKind::Cli) {
                     stderr = true;
+                } else {
+                    push_unique(&mut unimplemented, "journald");
+                }
+            } else if token.eq_ignore_ascii_case("journald") {
+                push_unique(&mut unimplemented, "journald");
+            } else if token.eq_ignore_ascii_case("file") {
+                push_unique(&mut unimplemented, "file");
+            }
+        }
+    } else {
+        for sink in &cfg.sinks().0 {
+            match sink {
+                SinkKind::Auto => {
+                    if matches!(kind, AppKind::Gui | AppKind::Cli) {
+                        stderr = true;
+                    } else {
+                        push_unique(&mut unimplemented, "journald");
+                    }
+                }
+                SinkKind::Stderr => {
+                    stderr = true;
+                }
+                SinkKind::Journald => {
+                    push_unique(&mut unimplemented, "journald");
+                }
+                SinkKind::File => {
+                    push_unique(&mut unimplemented, "file");
                 }
             }
-            SinkKind::Stderr => {
-                stderr = true;
-            }
-            SinkKind::Journald | SinkKind::File => {}
         }
     }
+
+    let mut fell_back_to_stderr = false;
+    if !stderr && !unimplemented.is_empty() {
+        stderr = true;
+        fell_back_to_stderr = true;
+    }
+
+    let mut active_names = Vec::new();
+    if stderr {
+        active_names.push("stderr");
+    }
+
     ResolvedSinks {
         stderr,
         test_capture: false,
+        active_names,
+        unimplemented,
+        fell_back_to_stderr,
     }
 }
 
@@ -247,53 +299,31 @@ mod tests {
     #[test]
     fn auto_sink_matrix_matches_app_kind() {
         let cfg = LogConfig::default();
-        assert_eq!(
-            resolve_sinks(AppKind::Gui, &cfg, None, false),
-            ResolvedSinks {
-                stderr: true,
-                test_capture: false
-            }
-        );
-        assert_eq!(
-            resolve_sinks(AppKind::Cli, &cfg, None, false),
-            ResolvedSinks {
-                stderr: true,
-                test_capture: false
-            }
-        );
-        assert_eq!(
-            resolve_sinks(AppKind::Tui, &cfg, None, false),
-            ResolvedSinks {
-                stderr: false,
-                test_capture: false
-            }
-        );
-        assert_eq!(
-            resolve_sinks(AppKind::Test, &cfg, None, false),
-            ResolvedSinks {
-                stderr: false,
-                test_capture: true
-            }
-        );
-        assert_eq!(
-            resolve_sinks(AppKind::Test, &cfg, None, true),
-            ResolvedSinks {
-                stderr: true,
-                test_capture: true
-            }
-        );
+        let gui = resolve_sinks(AppKind::Gui, &cfg, None, false);
+        assert!(gui.stderr && !gui.test_capture && !gui.fell_back_to_stderr);
+        let cli = resolve_sinks(AppKind::Cli, &cfg, None, false);
+        assert!(cli.stderr && !cli.test_capture && !cli.fell_back_to_stderr);
+        let tui = resolve_sinks(AppKind::Tui, &cfg, None, false);
+        assert!(!tui.stderr && !tui.test_capture && tui.active_names.is_empty());
+        let test_quiet = resolve_sinks(AppKind::Test, &cfg, None, false);
+        assert!(!test_quiet.stderr && test_quiet.test_capture);
+        let test_loud = resolve_sinks(AppKind::Test, &cfg, None, true);
+        assert!(test_loud.stderr && test_loud.test_capture);
+        let daemon = resolve_sinks(AppKind::UserDaemon, &cfg, None, false);
+        assert!(daemon.stderr && daemon.fell_back_to_stderr);
+        assert_eq!(daemon.unimplemented, vec!["journald"]);
     }
 
     #[test]
     fn env_sinks_override_works() {
         let cfg = LogConfig::default();
-        assert_eq!(
-            resolve_sinks(AppKind::UserDaemon, &cfg, Some("stderr"), false),
-            ResolvedSinks {
-                stderr: true,
-                test_capture: false
-            }
-        );
+        let res = resolve_sinks(AppKind::UserDaemon, &cfg, Some("stderr"), false);
+        assert!(res.stderr && !res.test_capture && !res.fell_back_to_stderr);
+
+        let fallback = resolve_sinks(AppKind::Cli, &cfg, Some("journald,file"), false);
+        assert!(fallback.stderr && fallback.fell_back_to_stderr);
+        assert_eq!(fallback.unimplemented, vec!["journald", "file"]);
+
         let mut cfg2 = LogConfig::default();
         let _ = Sinks(vec![SinkKind::Stderr]);
         cfg2.set_level(Level::Warn);

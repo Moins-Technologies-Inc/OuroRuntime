@@ -6,6 +6,13 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 /// Verbosity level for `[log]` configuration.
+///
+/// ```
+/// use ouro_runtime::Level;
+///
+/// let lvl = Level::default_for_build();
+/// assert!(matches!(lvl, Level::Debug | Level::Info));
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
@@ -192,6 +199,14 @@ impl Default for FileSink {
 
 ouro_config::section! {
     /// Logging configuration section (`[log]`).
+    ///
+    /// ```
+    /// use ouro_runtime::{Level, LogConfig};
+    ///
+    /// let mut cfg = LogConfig::default();
+    /// cfg.set_level(Level::Warn);
+    /// assert_eq!(*cfg.level(), Level::Warn);
+    /// ```
     pub struct LogConfig in "log" (version = 1) {
         /// Base verbosity level.
         level: Level = Level::default_for_build(), reload = hot, ui = choice;
@@ -223,6 +238,11 @@ impl LogConfig {
         self.filters = filters;
     }
 
+    /// Set the configured log sinks (restart-only).
+    pub fn set_sinks(&mut self, sinks: Sinks) {
+        self.sinks = sinks;
+    }
+
     /// Set the output format.
     pub fn set_format(&mut self, format: Format) {
         self.format = format;
@@ -238,6 +258,11 @@ impl LogConfig {
         self.span_events = span_events;
     }
 
+    /// Set the rotating file sink settings (restart-only).
+    pub fn set_file(&mut self, file: FileSink) {
+        self.file = file;
+    }
+
     /// Set whether timing capture is enabled.
     pub fn set_timing(&mut self, timing: bool) {
         self.timing = timing;
@@ -246,6 +271,14 @@ impl LogConfig {
 
 ouro_config::section! {
     /// Executor and multicore configuration section (`[runtime]`).
+    ///
+    /// ```
+    /// use ouro_runtime::RuntimeConfig;
+    ///
+    /// let mut cfg = RuntimeConfig::default();
+    /// cfg.set_shutdown_timeout_ms(250);
+    /// assert_eq!(*cfg.shutdown_timeout_ms(), 250);
+    /// ```
     pub struct RuntimeConfig in "runtime" (version = 1) {
         /// Enable parallel CPU execution when compiled with `multicore`.
         multicore: bool = false, reload = hot;
@@ -284,18 +317,68 @@ impl RuntimeConfig {
         self.multicore = multicore;
     }
 
+    /// Set the `threads` ceiling (restart-only).
+    pub fn set_threads(&mut self, threads: u16) {
+        self.threads = threads;
+    }
+
+    /// Set the `async_workers` count (restart-only).
+    pub fn set_async_workers(&mut self, async_workers: u16) {
+        self.async_workers = async_workers;
+    }
+
+    /// Set the `blocking_max` pool thread limit (restart-only).
+    pub fn set_blocking_max(&mut self, blocking_max: u16) {
+        self.blocking_max = blocking_max;
+    }
+
+    /// Set the `keepalive_ms` value (restart-only).
+    pub fn set_keepalive_ms(&mut self, ms: u32) {
+        self.keepalive_ms = ms;
+    }
+
+    /// Set the `parallel_min_items` threshold.
+    pub fn set_parallel_min_items(&mut self, items: u32) {
+        self.parallel_min_items = items;
+    }
+
     /// Set the `shutdown_timeout_ms` value.
     pub fn set_shutdown_timeout_ms(&mut self, ms: u32) {
         self.shutdown_timeout_ms = ms;
     }
 
+    /// Set the `serial_restarts` limit.
+    pub fn set_serial_restarts(&mut self, restarts: u8) {
+        self.serial_restarts = restarts;
+    }
+
+    /// Set the `worker_ready_ms` handshake bound (restart-only).
+    pub fn set_worker_ready_ms(&mut self, ms: u32) {
+        self.worker_ready_ms = ms;
+    }
+
+    /// Set the `exit_flush_ms` sink flush timeout.
+    pub fn set_exit_flush_ms(&mut self, ms: u32) {
+        self.exit_flush_ms = ms;
+    }
+
+    /// Set the `gpu_fault_limit` threshold.
+    pub fn set_gpu_fault_limit(&mut self, limit: u16) {
+        self.gpu_fault_limit = limit;
+    }
+
+    /// Set the `gpu_fault_window_s` sliding window in seconds.
+    pub fn set_gpu_fault_window_s(&mut self, secs: u32) {
+        self.gpu_fault_window_s = secs;
+    }
+
+    /// Set the `idle_poll_floor_ms` fallback poller floor.
+    pub fn set_idle_poll_floor_ms(&mut self, ms: u32) {
+        self.idle_poll_floor_ms = ms;
+    }
+
     /// Set the `slow_poll_warn_ms` threshold.
     pub fn set_slow_poll_warn_ms(&mut self, ms: u32) {
         self.slow_poll_warn_ms = ms;
-    }
-
-    /// Set the `keepalive_ms` value.
-    pub fn set_keepalive_ms(&mut self, ms: u32) {
-        self.keepalive_ms = ms;
     }
 }

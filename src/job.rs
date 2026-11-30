@@ -3,18 +3,20 @@
 use core::future::{Future, IntoFuture};
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::Wake;
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
+use tokio::sync::oneshot;
 use tokio::task::{JoinError, JoinHandle};
 
+use crate::blocking_pool::{BlockingCancelHandle, BlockingOutcome};
 use crate::error::{self, Trace};
 use crate::errors::JobError;
-use crate::exec_state::{AdmissionPermit, ExecShared};
-use crate::tls::on_async_worker;
+use crate::exec_shared::ExecShared;
+use crate::tls::{RuntimeLogGuard, StealDepthGuard, on_async_worker, on_pool_thread};
 
 struct ThreadWaker(Thread);
 
@@ -28,29 +30,49 @@ impl Wake for ThreadWaker {
     }
 }
 
-pub(crate) enum WaitOutcome<R> {
-    Completed(Result<R, JoinError>),
+pub(crate) enum WaitOutcome<T> {
+    Completed(T),
     TimedOut,
 }
 
-/// Poll `handle` to completion on the calling thread using local `Wake` + `thread::park`/`park_timeout`.
-///
-/// Uses zero Tokio timers, so mid-wait `Runtime::shutdown_timeout` and `Duration::MAX`/`Duration::ZERO`
-/// never panic (Spike 1a-1).
-pub(crate) fn wait_join_handle<R>(
-    mut handle: JoinHandle<R>,
+/// Poll an `Unpin` future to completion on the calling thread using local `Wake` + `thread::park`
+/// / `park_timeout`, stealing queued blocking tasks when called from a pool thread (B1).
+pub(crate) fn wait_future_with_stealing<F: Future + Unpin>(
+    mut fut: F,
     timeout: Option<Duration>,
-) -> WaitOutcome<R> {
+    shared: Option<&ExecShared>,
+) -> WaitOutcome<F::Output> {
     let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
     let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
     let mut cx = Context::from_waker(&waker);
 
     loop {
-        if let Poll::Ready(res) = Pin::new(&mut handle).poll(&mut cx) {
+        if let Poll::Ready(res) = Pin::new(&mut fut).poll(&mut cx) {
             return WaitOutcome::Completed(res);
         }
+        if let Some(d) = timeout
+            && d.is_zero()
+        {
+            return WaitOutcome::TimedOut;
+        }
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            return WaitOutcome::TimedOut;
+        }
+        if on_pool_thread()
+            && let Some(sh) = shared
+            && let Some(_steal_guard) = StealDepthGuard::try_enter()
+        {
+            if sh.blocking_queue.try_run_one() {
+                continue;
+            }
+            sh.blocking_queue.register_pool_waiter(thread::current());
+            if sh.blocking_queue.try_run_one() {
+                continue;
+            }
+        }
         match (timeout, deadline) {
-            (Some(d), _) if d.is_zero() => return WaitOutcome::TimedOut,
             (Some(_), Some(dl)) => {
                 let now = Instant::now();
                 if now >= dl {
@@ -63,11 +85,98 @@ pub(crate) fn wait_join_handle<R>(
     }
 }
 
+type ErrReporter<R> = Box<dyn FnOnce(R) + Send>;
+
+enum ReportSlotState<R> {
+    Pending,
+    Reporter(ErrReporter<R>),
+    Ready(R),
+    Taken,
+}
+
+/// Shared result/detach-report handoff slot between a spawned job and its [`Job`] handle (B4).
+pub(crate) struct ReportSlot<R> {
+    state: Mutex<ReportSlotState<R>>,
+}
+
+impl<R> ReportSlot<R> {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ReportSlotState::Pending),
+        })
+    }
+
+    pub(crate) fn deliver(&self, val: R) {
+        let reporter = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match core::mem::replace(&mut *guard, ReportSlotState::Taken) {
+                ReportSlotState::Reporter(f) => Some(f),
+                ReportSlotState::Pending | ReportSlotState::Ready(_) | ReportSlotState::Taken => {
+                    *guard = ReportSlotState::Ready(val);
+                    return;
+                }
+            }
+        };
+        if let Some(f) = reporter {
+            f(val);
+        }
+    }
+
+    pub(crate) fn take_ready(&self) -> Option<R> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match core::mem::replace(&mut *guard, ReportSlotState::Taken) {
+            ReportSlotState::Ready(val) => Some(val),
+            other => {
+                *guard = other;
+                None
+            }
+        }
+    }
+
+    pub(crate) fn attach_or_report(&self, f: ErrReporter<R>) {
+        let ready = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match core::mem::replace(&mut *guard, ReportSlotState::Taken) {
+                ReportSlotState::Pending => {
+                    *guard = ReportSlotState::Reporter(f);
+                    None
+                }
+                ReportSlotState::Ready(val) => Some((val, f)),
+                ReportSlotState::Reporter(prev) => {
+                    *guard = ReportSlotState::Reporter(prev);
+                    None
+                }
+                ReportSlotState::Taken => None,
+            }
+        };
+        if let Some((val, f)) = ready {
+            f(val);
+        }
+    }
+}
+
+pub(crate) enum JobHandle {
+    Async(JoinHandle<()>),
+    Blocking {
+        rx: oneshot::Receiver<BlockingOutcome>,
+        cancel: Arc<BlockingCancelHandle>,
+    },
+}
+
 pub(crate) enum JobInner<R> {
-    Handle {
-        handle: JoinHandle<R>,
+    Live {
+        handle: JobHandle,
+        slot: Arc<ReportSlot<R>>,
         explicit_abort: Arc<AtomicBool>,
-        rt_handle: tokio::runtime::Handle,
         shared: Arc<ExecShared>,
     },
     ShuttingDown,
@@ -85,17 +194,35 @@ pub struct Job<R> {
 }
 
 impl<R> Job<R> {
-    pub(crate) fn from_handle(
+    pub(crate) fn from_async(
         name: &'static str,
-        handle: JoinHandle<R>,
-        rt_handle: tokio::runtime::Handle,
+        handle: JoinHandle<()>,
+        slot: Arc<ReportSlot<R>>,
         shared: Arc<ExecShared>,
     ) -> Self {
         Self {
-            inner: JobInner::Handle {
-                handle,
+            inner: JobInner::Live {
+                handle: JobHandle::Async(handle),
+                slot,
                 explicit_abort: Arc::new(AtomicBool::new(false)),
-                rt_handle,
+                shared,
+            },
+            name,
+        }
+    }
+
+    pub(crate) fn from_blocking(
+        name: &'static str,
+        rx: oneshot::Receiver<BlockingOutcome>,
+        cancel: Arc<BlockingCancelHandle>,
+        slot: Arc<ReportSlot<R>>,
+        shared: Arc<ExecShared>,
+    ) -> Self {
+        Self {
+            inner: JobInner::Live {
+                handle: JobHandle::Blocking { rx, cancel },
+                slot,
+                explicit_abort: Arc::new(AtomicBool::new(false)),
                 shared,
             },
             name,
@@ -128,18 +255,35 @@ impl<R> Job<R> {
     fn wait_inner(self, timeout: Option<Duration>) -> Result<R, JobError> {
         if on_async_worker() {
             let trace = Trace::capture();
-            tracing::error!(job = self.name, "reentrant Job::wait on async worker");
+            if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
+                tracing::error!(job = self.name, "reentrant Job::wait on async worker");
+            }
             return Err(JobError::Reentrant { trace });
         }
         match self.inner {
             JobInner::ShuttingDown => Err(JobError::ShuttingDown),
-            JobInner::Handle {
+            JobInner::Live {
                 handle,
+                slot,
                 explicit_abort,
-                ..
-            } => match wait_join_handle(handle, timeout) {
-                WaitOutcome::TimedOut => Err(JobError::Timeout),
-                WaitOutcome::Completed(res) => map_join_result(self.name, &explicit_abort, res),
+                shared,
+            } => match handle {
+                JobHandle::Async(jh) => {
+                    match wait_future_with_stealing(jh, timeout, Some(&shared)) {
+                        WaitOutcome::TimedOut => Err(JobError::Timeout),
+                        WaitOutcome::Completed(res) => {
+                            map_async_join(self.name, &explicit_abort, &slot, res)
+                        }
+                    }
+                }
+                JobHandle::Blocking { rx, .. } => {
+                    match wait_future_with_stealing(rx, timeout, Some(&shared)) {
+                        WaitOutcome::TimedOut => Err(JobError::Timeout),
+                        WaitOutcome::Completed(res) => {
+                            map_blocking_join(self.name, &explicit_abort, &slot, res)
+                        }
+                    }
+                }
             },
         }
     }
@@ -148,14 +292,17 @@ impl<R> Job<R> {
     ///
     /// Async tasks cancel at their next `.await`; blocking jobs cancel only if not yet started.
     pub fn abort(&self) {
-        if let JobInner::Handle {
+        if let JobInner::Live {
             handle,
             explicit_abort,
             ..
         } = &self.inner
         {
             explicit_abort.store(true, Ordering::Release);
-            handle.abort();
+            match handle {
+                JobHandle::Async(jh) => jh.abort(),
+                JobHandle::Blocking { cancel, .. } => cancel.cancel_if_unstarted(),
+            }
         }
     }
 }
@@ -169,40 +316,18 @@ impl Job<()> {
 
 impl<T: Send + 'static, E: std::error::Error + Send + 'static> Job<Result<T, E>> {
     /// Release the handle and report any `Err` via [`crate::error::report`] when the job finishes.
+    ///
+    /// Costs zero extra tasks and zero extra admission permits; reports synchronously if the job
+    /// already completed (including after [`crate::Runtime::shutdown`]).
     pub fn detach_report(self) {
-        let name = self.name;
-        let JobInner::Handle {
-            handle,
-            rt_handle,
-            shared,
-            ..
-        } = self.inner
-        else {
+        let JobInner::Live { slot, .. } = self.inner else {
             return;
         };
-
-        let Some(permit) = AdmissionPermit::try_acquire(&shared) else {
-            return;
-        };
-
-        let _watcher = rt_handle.spawn(async move {
-            let _permit = permit;
-            match handle.await {
-                Ok(Ok(_)) => {}
-                Ok(Err(err)) => {
-                    error::report(&err);
-                }
-                Err(join_err) if join_err.is_panic() => {
-                    tracing::error!(
-                        job = name,
-                        kind = "async",
-                        reason = "panic",
-                        "detached job panicked"
-                    );
-                }
-                Err(_) => {}
+        slot.attach_or_report(Box::new(|res: Result<T, E>| {
+            if let Err(err) = res {
+                error::report(&err);
             }
-        });
+        }));
     }
 }
 
@@ -221,13 +346,24 @@ impl<R> Future for JobFuture<R> {
         let name = self.name;
         match &mut self.inner {
             JobInner::ShuttingDown => Poll::Ready(Err(JobError::ShuttingDown)),
-            JobInner::Handle {
+            JobInner::Live {
                 handle,
+                slot,
                 explicit_abort,
                 ..
-            } => match Pin::new(handle).poll(cx) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(res) => Poll::Ready(map_join_result(name, explicit_abort, res)),
+            } => match handle {
+                JobHandle::Async(jh) => match Pin::new(jh).poll(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(res) => {
+                        Poll::Ready(map_async_join(name, explicit_abort, slot, res))
+                    }
+                },
+                JobHandle::Blocking { rx, .. } => match Pin::new(rx).poll(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(res) => {
+                        Poll::Ready(map_blocking_join(name, explicit_abort, slot, res))
+                    }
+                },
             },
         }
     }
@@ -245,20 +381,40 @@ impl<R> IntoFuture for Job<R> {
     }
 }
 
-fn map_join_result<R>(
+fn map_async_join<R>(
     name: &'static str,
     explicit_abort: &AtomicBool,
-    res: Result<R, JoinError>,
+    slot: &ReportSlot<R>,
+    res: Result<(), JoinError>,
 ) -> Result<R, JobError> {
     match res {
-        Ok(v) => Ok(v),
-        Err(err) if err.is_panic() => {
-            tracing::error!(job = name, reason = "panic", "job panicked");
-            Err(JobError::Panicked {
-                name,
-                trace: Trace::capture(),
-            })
+        Ok(()) => slot.take_ready().ok_or(JobError::ShuttingDown),
+        Err(err) if err.is_panic() => Err(JobError::Panicked {
+            name,
+            trace: Trace::capture(),
+        }),
+        Err(_) => {
+            if explicit_abort.load(Ordering::Acquire) {
+                Err(JobError::Cancelled)
+            } else {
+                Err(JobError::ShuttingDown)
+            }
         }
+    }
+}
+
+fn map_blocking_join<R>(
+    name: &'static str,
+    explicit_abort: &AtomicBool,
+    slot: &ReportSlot<R>,
+    res: Result<BlockingOutcome, oneshot::error::RecvError>,
+) -> Result<R, JobError> {
+    match res {
+        Ok(BlockingOutcome::Completed) => slot.take_ready().ok_or(JobError::ShuttingDown),
+        Ok(BlockingOutcome::Panicked) => Err(JobError::Panicked {
+            name,
+            trace: Trace::capture(),
+        }),
         Err(_) => {
             if explicit_abort.load(Ordering::Acquire) {
                 Err(JobError::Cancelled)

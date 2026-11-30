@@ -2,6 +2,9 @@
 
 use core::cell::Cell;
 
+/// Maximum inline blocking-task steal nesting depth on a single pool thread.
+const MAX_STEAL_DEPTH: usize = 32;
+
 thread_local! {
     /// R10 async-worker flag: true on `ouro-async` and while polling `async_spawn`/`block_on_local`.
     static ASYNC_WORKER: Cell<bool> = const { Cell::new(false) };
@@ -11,14 +14,26 @@ thread_local! {
     static BOL_DEPTH: Cell<usize> = const { Cell::new(0) };
     /// Re-entrancy guard for the installed panic hook.
     static IN_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
-    /// Re-entrancy guard for the runtime-thread `Runtime::shutdown` error log (CORE-010:473).
-    static IN_SHUTDOWN_LOG: Cell<bool> = const { Cell::new(false) };
+    /// Re-entrancy guard for all internal `ouro-runtime` diagnostic `tracing::*!` emissions.
+    static IN_RUNTIME_LOG: Cell<bool> = const { Cell::new(false) };
+    /// Current inline blocking-task steal depth on this pool thread.
+    static STEAL_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Returns `true` only on an async worker thread or while polling an `Exec`-wrapped future (R10).
+///
+/// ```
+/// assert!(!ouro_runtime::on_async_worker());
+/// ```
 #[must_use]
 pub fn on_async_worker() -> bool {
     ASYNC_WORKER.with(Cell::get)
+}
+
+/// Returns `true` if the current thread is a Tokio blocking-pool thread.
+#[must_use]
+pub(crate) fn on_pool_thread() -> bool {
+    ON_POOL_THREAD.with(Cell::get)
 }
 
 /// Returns `true` on any runtime thread: `ouro-async`, blocking/CPU pool thread, or active
@@ -94,18 +109,43 @@ impl Drop for PanicHookGuard {
     }
 }
 
-/// Re-entrancy guard for runtime-thread shutdown error logging (CORE-010:473).
-pub(crate) struct ShutdownLogGuard;
+/// Re-entrancy guard for all internal diagnostic `tracing::*!` emissions in `ouro-runtime`.
+/// Prevents unbounded recursion if a custom `tracing_subscriber::Layer::on_event` re-enters
+/// runtime APIs on the same thread.
+pub(crate) struct RuntimeLogGuard;
 
-impl ShutdownLogGuard {
+impl RuntimeLogGuard {
     pub(crate) fn try_enter() -> Option<Self> {
-        IN_SHUTDOWN_LOG.with(|c| if c.replace(true) { None } else { Some(Self) })
+        IN_RUNTIME_LOG.with(|c| if c.replace(true) { None } else { Some(Self) })
     }
 }
 
-impl Drop for ShutdownLogGuard {
+impl Drop for RuntimeLogGuard {
     fn drop(&mut self) {
-        IN_SHUTDOWN_LOG.with(|c| c.set(false));
+        IN_RUNTIME_LOG.with(|c| c.set(false));
+    }
+}
+
+/// Bounded depth guard for inline blocking-task stealing on pool threads.
+pub(crate) struct StealDepthGuard;
+
+impl StealDepthGuard {
+    pub(crate) fn try_enter() -> Option<Self> {
+        STEAL_DEPTH.with(|c| {
+            let cur = c.get();
+            if cur >= MAX_STEAL_DEPTH {
+                None
+            } else {
+                c.set(cur.saturating_add(1));
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for StealDepthGuard {
+    fn drop(&mut self) {
+        STEAL_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
     }
 }
 
@@ -114,12 +154,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shutdown_log_and_panic_hook_guards_prevent_reentry() {
-        let g1 = ShutdownLogGuard::try_enter().expect("first enter");
-        assert!(ShutdownLogGuard::try_enter().is_none(), "re-entry blocked");
+    fn runtime_log_and_panic_hook_guards_prevent_reentry() {
+        let g1 = RuntimeLogGuard::try_enter().expect("first enter");
+        assert!(RuntimeLogGuard::try_enter().is_none(), "re-entry blocked");
         drop(g1);
         assert!(
-            ShutdownLogGuard::try_enter().is_some(),
+            RuntimeLogGuard::try_enter().is_some(),
             "re-enterable after drop"
         );
 
