@@ -265,7 +265,16 @@ fn build_driver(cfg: &RuntimeConfig) -> Result<Arc<ExecInner>, ExecError> {
                 .on_thread_start(move || {
                     // Very first instruction before any tracing (E227 / CORE-010:62).
                     tls::mark_pool_thread();
-                    shared_start.pool_threads.fetch_add(1, Ordering::AcqRel);
+                    let prev = shared_start.pool_threads.fetch_add(1, Ordering::SeqCst);
+                    if prev + 1 >= blocking_max
+                        && shared_start
+                            .blocking_queue
+                            .blocking_queued
+                            .load(Ordering::SeqCst)
+                            > 0
+                    {
+                        shared_start.blocking_queue.wake_one_waiter();
+                    }
                     if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
                         tracing::debug!(
                             thread = thread::current().name().unwrap_or("ouro-rt"),
@@ -274,7 +283,7 @@ fn build_driver(cfg: &RuntimeConfig) -> Result<Arc<ExecInner>, ExecError> {
                     }
                 })
                 .on_thread_stop(move || {
-                    shared_stop.pool_threads.fetch_sub(1, Ordering::AcqRel);
+                    shared_stop.pool_threads.fetch_sub(1, Ordering::SeqCst);
                     if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
                         tracing::debug!(
                             thread = thread::current().name().unwrap_or("ouro-rt"),

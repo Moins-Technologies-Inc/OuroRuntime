@@ -50,7 +50,7 @@ pub(crate) fn wait_future_with_stealing<F: Future + Unpin>(
     let baton_pass_on_exit = |pending: bool| {
         if pending
             && let Some(sh) = shared
-            && sh.blocking_queue.blocking_queued.load(Ordering::Acquire) > 0
+            && sh.blocking_queue.blocking_queued.load(Ordering::SeqCst) > 0
         {
             sh.blocking_queue.wake_one_waiter();
         }
@@ -89,19 +89,17 @@ pub(crate) fn wait_future_with_stealing<F: Future + Unpin>(
                 }
             }
             let guard = sh.blocking_queue.register_pool_waiter(thread::current());
-            if sh.blocking_queue.is_saturated()
-                && let Some(_steal_guard) = StealDepthGuard::try_enter()
-            {
-                let ran = sh.blocking_queue.try_run_one();
-                pending_baton = false;
-                if ran {
-                    let _was_popped = guard.disarm_after_park();
-                    continue;
+            if sh.blocking_queue.is_saturated() {
+                if let Some(_steal_guard) = StealDepthGuard::try_enter() {
+                    let ran = sh.blocking_queue.try_run_one();
+                    if ran {
+                        pending_baton = guard.disarm_after_park();
+                        continue;
+                    }
+                    pending_baton = false;
                 }
-            }
-            if sh.blocking_queue.pool_at_cap()
-                && !sh.blocking_queue.is_saturated()
-                && sh.blocking_queue.blocking_queued.load(Ordering::Acquire) > 0
+            } else if sh.blocking_queue.pool_at_cap()
+                && sh.blocking_queue.blocking_queued.load(Ordering::SeqCst) > 0
             {
                 cap_park_1ms = true;
             }

@@ -45,7 +45,7 @@ impl BlockingCancelHandle {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            self.queue.blocking_queued.fetch_sub(1, Ordering::AcqRel);
+            self.queue.blocking_queued.fetch_sub(1, Ordering::SeqCst);
             let work = self
                 .task
                 .work
@@ -64,7 +64,7 @@ impl BlockingCancelHandle {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            self.queue.blocking_queued.fetch_sub(1, Ordering::AcqRel);
+            self.queue.blocking_queued.fetch_sub(1, Ordering::SeqCst);
             let work = self
                 .task
                 .work
@@ -135,7 +135,7 @@ impl Drop for PoolWaiterGuard<'_> {
                 true
             }
         };
-        if was_popped && self.queue.blocking_queued.load(Ordering::Acquire) > 0 {
+        if was_popped && self.queue.blocking_queued.load(Ordering::SeqCst) > 0 {
             self.queue.wake_one_waiter();
         }
     }
@@ -189,7 +189,7 @@ impl BlockingQueue {
 
     /// Returns `true` when live blocking-pool OS threads have reached `blocking_max`.
     pub(crate) fn pool_at_cap(&self) -> bool {
-        self.pool_threads.load(Ordering::Acquire) >= self.blocking_max
+        self.pool_threads.load(Ordering::SeqCst) >= self.blocking_max
     }
 
     /// Returns `true` when active blocking-pool workers have reached `blocking_max`, OR when
@@ -199,7 +199,7 @@ impl BlockingQueue {
         if self.active_workers.load(Ordering::Acquire) >= self.blocking_max {
             return true;
         }
-        if !self.pool_at_cap() || self.blocking_queued.load(Ordering::Acquire) == 0 {
+        if !self.pool_at_cap() || self.blocking_queued.load(Ordering::SeqCst) == 0 {
             return false;
         }
         let state = self
@@ -238,7 +238,7 @@ impl BlockingQueue {
             work: Mutex::new(Some(work)),
         });
 
-        let queued = self.blocking_queued.fetch_add(1, Ordering::AcqRel) + 1;
+        let queued = self.blocking_queued.fetch_add(1, Ordering::SeqCst) + 1;
         let closed = {
             let mut state = self
                 .queue
@@ -258,7 +258,7 @@ impl BlockingQueue {
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                self.blocking_queued.fetch_sub(1, Ordering::AcqRel);
+                self.blocking_queued.fetch_sub(1, Ordering::SeqCst);
                 let dropped_work = task
                     .work
                     .lock()
@@ -314,7 +314,7 @@ impl BlockingQueue {
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                self.blocking_queued.fetch_sub(1, Ordering::AcqRel);
+                self.blocking_queued.fetch_sub(1, Ordering::SeqCst);
                 // If we are at `blocking_max` and more queued tasks remain, wake one parked
                 // pool waiter before running `f()` so nested work cannot stall.
                 if has_more && (self.is_saturated() || self.pool_at_cap()) {
@@ -367,7 +367,7 @@ impl BlockingQueue {
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                self.blocking_queued.fetch_sub(1, Ordering::AcqRel);
+                self.blocking_queued.fetch_sub(1, Ordering::SeqCst);
                 let work = task
                     .work
                     .lock()
@@ -438,7 +438,7 @@ mod tests {
             dropped.load(Ordering::Acquire),
             "work must be dropped immediately when enqueued after cancel_unstarted()"
         );
-        assert_eq!(q.blocking_queued.load(Ordering::Acquire), 0);
+        assert_eq!(q.blocking_queued.load(Ordering::SeqCst), 0);
         assert!(!q.try_run_one());
     }
 
