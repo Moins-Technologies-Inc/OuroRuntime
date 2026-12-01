@@ -4,7 +4,10 @@ use core::fmt;
 use std::error::Error;
 
 #[cfg(any(debug_assertions, feature = "error-trace"))]
-use crate::errors::{ApplyError, ExecError, InitError, JobError, RecvError, RunError};
+use crate::errors::{
+    ApplyError, ExecError, FaultError, HookError, InitError, JobError, RecvError, RelaunchError,
+    RunError,
+};
 use crate::tls::RuntimeLogGuard;
 #[cfg(not(any(debug_assertions, feature = "error-trace")))]
 use tracing_error as _;
@@ -117,6 +120,21 @@ fn extract_trace<'a>(err: &'a (dyn Error + 'static)) -> Option<&'a Trace> {
             return Some(t);
         }
         if let Some(v) = e.downcast_ref::<RecvError>()
+            && let Some(t) = v.trace()
+        {
+            return Some(t);
+        }
+        if let Some(v) = e.downcast_ref::<HookError>()
+            && let Some(t) = v.trace()
+        {
+            return Some(t);
+        }
+        if let Some(v) = e.downcast_ref::<RelaunchError>()
+            && let Some(t) = v.trace()
+        {
+            return Some(t);
+        }
+        if let Some(v) = e.downcast_ref::<FaultError>()
             && let Some(t) = v.trace()
         {
             return Some(t);

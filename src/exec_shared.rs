@@ -50,6 +50,8 @@ pub(crate) struct ExecShared {
     pub(crate) fd_watches: AtomicUsize,
     dedicated_next_id: AtomicU64,
     dedicated_threads: Mutex<DedicatedRegistry>,
+    #[cfg(target_os = "linux")]
+    pub(crate) proc_worker: crate::process::ProcWorkerSlot,
 }
 
 impl ExecShared {
@@ -94,6 +96,8 @@ impl ExecShared {
                 closed: false,
                 threads: Vec::new(),
             }),
+            #[cfg(target_os = "linux")]
+            proc_worker: crate::process::ProcWorkerSlot::new(),
         };
         (shared, shutdown_rx, bol_drained_rx)
     }
@@ -102,6 +106,8 @@ impl ExecShared {
         self.bol_admission.close();
         self.admission.close();
         self.cpu_semaphore.close();
+        #[cfg(target_os = "linux")]
+        self.proc_worker.close();
         {
             let mut guard = self
                 .dedicated_threads

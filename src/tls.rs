@@ -10,6 +10,9 @@ thread_local! {
     static ASYNC_WORKER: Cell<bool> = const { Cell::new(false) };
     /// Set to `true` as the first instruction of `Builder::on_thread_start` and never cleared.
     static ON_POOL_THREAD: Cell<bool> = const { Cell::new(false) };
+    /// Set to `true` on the dedicated `ouro-proc` thread (separate from `ON_POOL_THREAD`).
+    #[cfg(target_os = "linux")]
+    static ON_PROC_THREAD: Cell<bool> = const { Cell::new(false) };
     /// Active `block_on_local` nesting depth on this thread (separate from R10 `ASYNC_WORKER`).
     static BOL_DEPTH: Cell<usize> = const { Cell::new(0) };
     /// Re-entrancy guard for the installed panic hook.
@@ -48,7 +51,17 @@ pub(crate) fn in_cpu_job() -> bool {
 /// `block_on_local` (including `fut::drop` and wakers via `BOL_DEPTH`).
 #[must_use]
 pub(crate) fn on_runtime_thread() -> bool {
-    on_async_worker() || ON_POOL_THREAD.with(Cell::get) || BOL_DEPTH.with(Cell::get) > 0
+    #[cfg(target_os = "linux")]
+    let on_proc = ON_PROC_THREAD.with(Cell::get);
+    #[cfg(not(target_os = "linux"))]
+    let on_proc = false;
+    on_async_worker() || ON_POOL_THREAD.with(Cell::get) || on_proc || BOL_DEPTH.with(Cell::get) > 0
+}
+
+/// Mark the current thread permanently as the dedicated `ouro-proc` thread.
+#[cfg(target_os = "linux")]
+pub(crate) fn mark_proc_thread() {
+    ON_PROC_THREAD.with(|c| c.set(true));
 }
 
 /// Mark the current thread permanently as a Tokio blocking-pool thread.

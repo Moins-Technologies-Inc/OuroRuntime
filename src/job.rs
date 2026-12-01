@@ -276,6 +276,10 @@ pub(crate) enum JobHandle {
         chunk_cancels: Vec<Arc<CpuCancelHandle>>,
         abort: tokio::task::AbortHandle,
     },
+    #[cfg(target_os = "linux")]
+    Oneshot {
+        rx: oneshot::Receiver<BlockingOutcome>,
+    },
 }
 
 pub(crate) enum JobInner<R> {
@@ -376,6 +380,25 @@ impl<R> Job<R> {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_oneshot(
+        name: &'static str,
+        rx: oneshot::Receiver<BlockingOutcome>,
+        slot: Arc<ReportSlot<R>>,
+        explicit_abort: Arc<AtomicBool>,
+        shared: Arc<ExecShared>,
+    ) -> Self {
+        Self {
+            inner: JobInner::Live {
+                handle: JobHandle::Oneshot { rx },
+                slot,
+                explicit_abort,
+                shared,
+            },
+            name,
+        }
+    }
+
     pub(crate) fn shutting_down(name: &'static str) -> Self {
         Self {
             inner: JobInner::ShuttingDown,
@@ -459,6 +482,15 @@ impl<R> Job<R> {
                         }
                     }
                 }
+                #[cfg(target_os = "linux")]
+                JobHandle::Oneshot { rx } => {
+                    match wait_future_with_stealing(rx, timeout, Some(&shared)) {
+                        WaitOutcome::TimedOut => Err(JobError::Timeout),
+                        WaitOutcome::Completed(res) => {
+                            map_blocking_join(self.name, &explicit_abort, &slot, res)
+                        }
+                    }
+                }
             },
         }
     }
@@ -488,6 +520,8 @@ impl<R> Job<R> {
                         cancel.cancel_if_unstarted();
                     }
                 }
+                #[cfg(target_os = "linux")]
+                JobHandle::Oneshot { .. } => {}
             }
         }
     }
@@ -547,6 +581,13 @@ impl<R> Future for JobFuture<R> {
                 JobHandle::Blocking { rx, .. }
                 | JobHandle::Cpu { rx, .. }
                 | JobHandle::CpuMap { rx, .. } => match Pin::new(rx).poll(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(res) => {
+                        Poll::Ready(map_blocking_join(name, explicit_abort, slot, res))
+                    }
+                },
+                #[cfg(target_os = "linux")]
+                JobHandle::Oneshot { rx } => match Pin::new(rx).poll(cx) {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(res) => {
                         Poll::Ready(map_blocking_join(name, explicit_abort, slot, res))

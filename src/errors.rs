@@ -114,7 +114,63 @@ impl Error for ReloadError {
     }
 }
 
-/// Errors returned by [`crate::init`].
+/// Errors returned by a pre-thread hook passed to [`crate::main_init!`].
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum HookError {
+    /// Hook failed with a diagnostic message.
+    #[error("pre-thread hook {hook:?} failed: {message}")]
+    Failed {
+        /// Static hook identifier.
+        hook: &'static str,
+        /// Diagnostic message.
+        message: String,
+        /// Creation-site trace.
+        trace: Trace,
+    },
+    /// Hook encountered an underlying I/O error.
+    #[error("pre-thread hook {hook:?} I/O error")]
+    Io {
+        /// Static hook identifier.
+        hook: &'static str,
+        /// Underlying OS I/O error.
+        #[source]
+        source: std::io::Error,
+        /// Creation-site trace.
+        trace: Trace,
+    },
+}
+
+impl HookError {
+    /// Construct a [`HookError::Failed`] with a captured dev trace.
+    #[must_use]
+    pub fn failed(hook: &'static str, message: impl Into<String>) -> Self {
+        Self::Failed {
+            hook,
+            message: message.into(),
+            trace: Trace::capture(),
+        }
+    }
+
+    /// Construct a [`HookError::Io`] with a captured dev trace.
+    #[must_use]
+    pub fn io(hook: &'static str, source: std::io::Error) -> Self {
+        Self::Io {
+            hook,
+            source,
+            trace: Trace::capture(),
+        }
+    }
+
+    #[cfg(any(debug_assertions, feature = "error-trace"))]
+    pub(crate) fn trace(&self) -> Option<&Trace> {
+        match self {
+            Self::Failed { trace, .. } | Self::Io { trace, .. } => Some(trace),
+        }
+    }
+}
+
+/// Errors returned by [`crate::init`] and [`crate::main_init!`].
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum InitError {
@@ -133,13 +189,50 @@ pub enum InitError {
         /// Creation-site trace.
         trace: Trace,
     },
+    /// `main_init!` was called with more than one thread active, or a hook spawned a thread.
+    #[error("process is not single-threaded ({threads} threads active)")]
+    NotSingleThreaded {
+        /// Observed thread count from `/proc/self/stat`.
+        threads: usize,
+        /// Creation-site trace.
+        trace: Trace,
+    },
+    /// A pre-thread hook still requested environment changes after self re-exec.
+    #[error("pre-thread self re-exec loop detected")]
+    ReexecLoop {
+        /// Creation-site trace.
+        trace: Trace,
+    },
+    /// Self re-exec via `/proc/self/exe` failed.
+    #[error("pre-thread self re-exec failed")]
+    ReexecFailed {
+        /// Underlying OS I/O error.
+        #[source]
+        source: std::io::Error,
+        /// Creation-site trace.
+        trace: Trace,
+    },
+    /// A pre-thread hook returned an error.
+    #[error("pre-thread hook failed")]
+    Hook {
+        /// Hook error payload.
+        #[source]
+        source: HookError,
+        /// Creation-site trace.
+        trace: Trace,
+    },
 }
 
 impl InitError {
     #[cfg(any(debug_assertions, feature = "error-trace"))]
     pub(crate) fn trace(&self) -> Option<&Trace> {
         match self {
-            Self::AlreadyInitialised { trace } | Self::Subscriber { trace, .. } => Some(trace),
+            Self::AlreadyInitialised { trace }
+            | Self::Subscriber { trace, .. }
+            | Self::NotSingleThreaded { trace, .. }
+            | Self::ReexecLoop { trace }
+            | Self::ReexecFailed { trace, .. }
+            | Self::Hook { trace, .. } => Some(trace),
         }
     }
 }
@@ -359,6 +452,107 @@ impl RecvError {
         match self {
             Self::Reentrant { trace } => Some(trace),
             Self::Closed | Self::Timeout => None,
+        }
+    }
+}
+
+/// Errors returned by [`crate::relaunch`].
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum RelaunchError {
+    /// Re-executing `/proc/self/exe` failed.
+    #[error("relaunch exec failed")]
+    Exec {
+        /// Underlying OS I/O error.
+        #[source]
+        source: std::io::Error,
+        /// Creation-site trace.
+        trace: Trace,
+    },
+}
+
+impl RelaunchError {
+    #[cfg(any(debug_assertions, feature = "error-trace"))]
+    pub(crate) fn trace(&self) -> Option<&Trace> {
+        match self {
+            Self::Exec { trace, .. } => Some(trace),
+        }
+    }
+}
+
+/// Errors returned by [`crate::gpu_faults::record`] and [`crate::gpu_faults::status`].
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum FaultError {
+    /// The user runtime directory environment variable is unset or empty.
+    #[error("user runtime directory is not set")]
+    MissingRuntimeDir {
+        /// Creation-site trace.
+        trace: Trace,
+    },
+    /// Application name cannot be used as a fault counter filename.
+    #[error("invalid application name {name:?} for GPU-fault counter")]
+    InvalidAppName {
+        /// Invalid application name.
+        name: String,
+        /// Creation-site trace.
+        trace: Trace,
+    },
+    /// Fault counter path has unsafe permissions.
+    #[error("GPU-fault counter path {} has unsafe mode {mode:#o}", path.display())]
+    Permission {
+        /// Path to the offending file or directory.
+        path: std::path::PathBuf,
+        /// Observed permission bits.
+        mode: u32,
+        /// Creation-site trace.
+        trace: Trace,
+    },
+    /// Fault counter file or directory is owned by another user.
+    #[error("GPU-fault counter path {} owned by uid {owner_uid} (expected {expected_uid})", path.display())]
+    Ownership {
+        /// Path to the offending file or directory.
+        path: std::path::PathBuf,
+        /// Observed owner uid.
+        owner_uid: u32,
+        /// Expected effective uid.
+        expected_uid: u32,
+        /// Creation-site trace.
+        trace: Trace,
+    },
+    /// Fault counter file is corrupt or not a regular file.
+    #[error("GPU-fault counter file {} is corrupt: {reason}", path.display())]
+    Corrupt {
+        /// Path to the offending file.
+        path: std::path::PathBuf,
+        /// Short corruption reason.
+        reason: &'static str,
+        /// Creation-site trace.
+        trace: Trace,
+    },
+    /// Underlying filesystem I/O error.
+    #[error("GPU-fault counter I/O error on {}", path.display())]
+    Io {
+        /// Path involved in the I/O operation.
+        path: std::path::PathBuf,
+        /// Underlying OS I/O error.
+        #[source]
+        source: std::io::Error,
+        /// Creation-site trace.
+        trace: Trace,
+    },
+}
+
+impl FaultError {
+    #[cfg(any(debug_assertions, feature = "error-trace"))]
+    pub(crate) fn trace(&self) -> Option<&Trace> {
+        match self {
+            Self::MissingRuntimeDir { trace }
+            | Self::InvalidAppName { trace, .. }
+            | Self::Permission { trace, .. }
+            | Self::Ownership { trace, .. }
+            | Self::Corrupt { trace, .. }
+            | Self::Io { trace, .. } => Some(trace),
         }
     }
 }
