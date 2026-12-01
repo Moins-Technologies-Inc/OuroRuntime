@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use ouro_runtime::{
     AppInfo, AppKind, FdMap, LogConfig, ProcessSpec, RuntimeConfig, Signal, child_env, exec, init,
 };
-use rustix::pipe::{PipeFlags, pipe_with};
+use rustix::pipe::{PipeFlags, pipe, pipe_with};
 
 fn run_subprocess_mode(mode: &str) -> std::process::Output {
     let exe = std::env::current_exe().expect("current_exe");
@@ -466,6 +466,148 @@ fn subprocess_dispatch() {
             drop(fs::remove_dir_all(&tmp));
             let _ = rt.shutdown();
         }
+        "f2_hardening" => {
+            let rt = init(AppInfo {
+                name: "spawn-f2-test",
+                version: "0.1.0",
+                kind: AppKind::Test,
+            })
+            .expect("init");
+            let ex = exec().expect("exec");
+
+            let tmp = std::env::temp_dir().join(format!("ouro-spawn-f2-{}", std::process::id()));
+            drop(fs::remove_dir_all(&tmp));
+            fs::create_dir_all(&tmp).expect("mkdir");
+
+            // 1. CRLF shebang: #!/bin/sh\r\n must NOT strip \r -> NotFound.
+            let crlf_script = tmp.join("crlf.sh");
+            fs::write(&crlf_script, b"#!/bin/sh\r\necho hi\r\n").expect("write crlf");
+            fs::set_permissions(&crlf_script, fs::Permissions::from_mode(0o755)).expect("chmod");
+            let crlf_err = ex
+                .spawn_process(
+                    "crlf-shebang",
+                    ProcessSpec::new(&crlf_script).parent_death_signal(Signal::KILL),
+                )
+                .wait()
+                .expect("job")
+                .expect_err("CRLF shebang must fail");
+            assert_eq!(crlf_err.kind(), ErrorKind::NotFound, "got {crlf_err:?}");
+
+            // 2. Empty shebang: #!\n must fail with ENOEXEC before spawning setpriv (no /bin/sh).
+            let empty_sb = tmp.join("empty_sb.sh");
+            let marker = tmp.join("should_not_exist");
+            fs::write(&empty_sb, format!("#!\ntouch {}\n", marker.display()))
+                .expect("write empty_sb");
+            fs::set_permissions(&empty_sb, fs::Permissions::from_mode(0o755)).expect("chmod");
+            let empty_err = ex
+                .spawn_process(
+                    "empty-shebang",
+                    ProcessSpec::new(&empty_sb).parent_death_signal(Signal::KILL),
+                )
+                .wait()
+                .expect("job")
+                .expect_err("empty shebang must fail");
+            assert_eq!(
+                empty_err.raw_os_error(),
+                Some(rustix::io::Errno::NOEXEC.raw_os_error()),
+                "expected ENOEXEC, got {empty_err:?}"
+            );
+            assert!(!marker.exists(), "empty shebang must not execute script");
+
+            // 3. Relative shebang #!./interp resolved against spec.current_dir.
+            let rel_interp = tmp.join("interp");
+            fs::write(&rel_interp, "#!/bin/sh\nprintf REL_OK\n").expect("write interp");
+            fs::set_permissions(&rel_interp, fs::Permissions::from_mode(0o755)).expect("chmod");
+            let rel_script = tmp.join("use_rel.sh");
+            fs::write(&rel_script, "#!./interp\n").expect("write use_rel");
+            fs::set_permissions(&rel_script, fs::Permissions::from_mode(0o755)).expect("chmod");
+            let rel_child = ex
+                .spawn_process(
+                    "rel-shebang",
+                    ProcessSpec::new(&rel_script)
+                        .current_dir(&tmp)
+                        .parent_death_signal(Signal::KILL)
+                        .stdout(Stdio::piped()),
+                )
+                .wait()
+                .expect("job")
+                .expect("relative shebang with current_dir must succeed");
+            let rel_out = rel_child.wait_with_output().expect("wait");
+            assert!(rel_out.status.success());
+            assert_eq!(String::from_utf8_lossy(&rel_out.stdout), "REL_OK");
+
+            // 4. FdMap target == i32::MAX must fail with InvalidInput.
+            let (rmax, _wmax) = pipe_with(PipeFlags::CLOEXEC).expect("pipe");
+            let max_err = ex
+                .spawn_process(
+                    "fd-max",
+                    ProcessSpec::new("/usr/bin/true").fd(FdMap {
+                        fd: rmax,
+                        target: i32::MAX,
+                    }),
+                )
+                .wait()
+                .expect("job")
+                .expect_err("target == i32::MAX must fail");
+            assert_eq!(max_err.kind(), ErrorKind::InvalidInput);
+
+            // 5. Non-CLOEXEC FdMap.fd (rustix::pipe::pipe()): parent fd gets FD_CLOEXEC set so
+            // child only sees target fd (3), not the original non-CLOEXEC raw fd.
+            let (r_noclx, w_noclx) = pipe().expect("non-cloexec pipe");
+            let orig_raw = r_noclx.as_raw_fd();
+            assert!(orig_raw >= 3);
+            let mut fw = std::fs::File::from(w_noclx);
+            fw.write_all(b"NOCLX_OK").expect("write");
+            drop(fw);
+            let target_fd = if orig_raw == 3 { 4 } else { 3 };
+            let check_script = format!(
+                "val=$(cat <&{target_fd}); if [ -e /proc/$$/fd/{orig_raw} ]; then echo LEAKED; else printf %s \"$val\"; fi"
+            );
+            let noclx_child = ex
+                .spawn_process(
+                    "fd-non-cloexec",
+                    ProcessSpec::new("/bin/sh")
+                        .arg("-c")
+                        .arg(check_script)
+                        .stdout(Stdio::piped())
+                        .fd(FdMap {
+                            fd: r_noclx,
+                            target: target_fd,
+                        }),
+                )
+                .wait()
+                .expect("job")
+                .expect("spawn non-cloexec fd");
+            let noclx_out = noclx_child.wait_with_output().expect("wait");
+            assert!(noclx_out.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&noclx_out.stdout),
+                "NOCLX_OK",
+                "non-CLOEXEC parent fd leaked into child"
+            );
+
+            // 6. FIFO as executable with parent_death_signal must fail non-blocking with PermissionDenied.
+            let fifo = tmp.join("exec_fifo");
+            let mkfifo = Command::new("/usr/bin/mkfifo")
+                .arg("-m")
+                .arg("0755")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(mkfifo.success());
+            let fifo_err = ex
+                .spawn_process(
+                    "fifo-exec",
+                    ProcessSpec::new(&fifo).parent_death_signal(Signal::KILL),
+                )
+                .wait()
+                .expect("job")
+                .expect_err("FIFO executable must fail");
+            assert_eq!(fifo_err.kind(), ErrorKind::PermissionDenied);
+
+            drop(fs::remove_dir_all(&tmp));
+            let _ = rt.shutdown();
+        }
         other => panic!("unknown mode: {other}"),
     }
 }
@@ -543,4 +685,15 @@ fn spawn_process_pdeathsig_kills_child_when_parent_exits() {
         std::thread::sleep(Duration::from_millis(20));
     }
     panic!("child pid {child_pid} still alive after parent exited (PDEATHSIG failed)");
+}
+
+#[test]
+fn spawn_process_f2_shebang_fd_and_fifo_hardening() {
+    let out = run_subprocess_mode("f2_hardening");
+    assert!(
+        out.status.success(),
+        "f2_hardening failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

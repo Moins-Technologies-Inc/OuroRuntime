@@ -94,6 +94,123 @@ fn gpu_faults_child() {
                 "got {perm_err:?}"
             );
         }
+        "symlink_ouro_dir" => {
+            let target = xdg.join("real_ouro");
+            fs::create_dir_all(&target).expect("mkdir target");
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).expect("chmod");
+            std::os::unix::fs::symlink(&target, xdg.join("ouro")).expect("symlink");
+
+            let err = gpu_faults::status().expect_err("symlinked ouro/ status must fail");
+            assert!(
+                matches!(err, FaultError::Corrupt { .. }),
+                "expected Corrupt for symlinked ouro/ status, got {err:?}"
+            );
+            let err2 = gpu_faults::record("lost").expect_err("symlinked ouro/ record must fail");
+            assert!(
+                matches!(err2, FaultError::Corrupt { .. }),
+                "expected Corrupt for symlinked ouro/ record, got {err2:?}"
+            );
+        }
+        "world_writable_ouro_dir" => {
+            fs::create_dir_all(xdg.join("ouro")).expect("mkdir");
+            fs::set_permissions(xdg.join("ouro"), fs::Permissions::from_mode(0o777))
+                .expect("chmod 0777");
+
+            let err = gpu_faults::status().expect_err("0777 ouro/ status must fail");
+            assert!(
+                matches!(err, FaultError::Permission { mode, .. } if (mode & 0o022) != 0),
+                "expected Permission for 0777 ouro/ status, got {err:?}"
+            );
+            let err2 = gpu_faults::record("lost").expect_err("0777 ouro/ record must fail");
+            assert!(
+                matches!(err2, FaultError::Permission { mode, .. } if (mode & 0o022) != 0),
+                "expected Permission for 0777 ouro/ record, got {err2:?}"
+            );
+        }
+        "world_writable_xdg_dir" => {
+            fs::set_permissions(&xdg, fs::Permissions::from_mode(0o777)).expect("chmod 0777");
+
+            let err = gpu_faults::status().expect_err("0777 XDG_RUNTIME_DIR status must fail");
+            assert!(
+                matches!(err, FaultError::Permission { mode, .. } if (mode & 0o077) != 0),
+                "expected Permission for 0777 XDG_RUNTIME_DIR status, got {err:?}"
+            );
+            let err2 =
+                gpu_faults::record("lost").expect_err("0777 XDG_RUNTIME_DIR record must fail");
+            assert!(
+                matches!(err2, FaultError::Permission { mode, .. } if (mode & 0o077) != 0),
+                "expected Permission for 0777 XDG_RUNTIME_DIR record, got {err2:?}"
+            );
+        }
+        "fifo_fault_file" => {
+            fs::create_dir_all(xdg.join("ouro")).expect("mkdir");
+            fs::set_permissions(xdg.join("ouro"), fs::Permissions::from_mode(0o700))
+                .expect("chmod");
+            let mkfifo = Command::new("/usr/bin/mkfifo")
+                .arg("-m")
+                .arg("0600")
+                .arg(&fault_file)
+                .status()
+                .expect("mkfifo");
+            assert!(mkfifo.success(), "mkfifo failed");
+
+            let err = gpu_faults::status().expect_err("FIFO fault file must fail without blocking");
+            assert!(
+                matches!(err, FaultError::Corrupt { .. }),
+                "expected Corrupt for FIFO fault file, got {err:?}"
+            );
+            let err2 = gpu_faults::record("lost")
+                .expect_err("FIFO fault file record must fail without blocking");
+            assert!(
+                matches!(err2, FaultError::Corrupt { .. }),
+                "expected Corrupt for FIFO fault file record, got {err2:?}"
+            );
+        }
+        "oversize_fault_file" => {
+            fs::create_dir_all(xdg.join("ouro")).expect("mkdir");
+            fs::set_permissions(xdg.join("ouro"), fs::Permissions::from_mode(0o700))
+                .expect("chmod");
+            let mut big = String::new();
+            while big.len() <= 66 * 1024 {
+                big.push_str("1700000000\n");
+            }
+            fs::write(&fault_file, big).expect("write big");
+            fs::set_permissions(&fault_file, fs::Permissions::from_mode(0o600)).expect("chmod");
+
+            let err = gpu_faults::status().expect_err(">64KiB fault file must fail");
+            assert!(
+                matches!(err, FaultError::Corrupt { .. }),
+                "expected Corrupt for >64KiB fault file, got {err:?}"
+            );
+            let err2 = gpu_faults::record("lost").expect_err(">64KiB record must fail");
+            assert!(
+                matches!(err2, FaultError::Corrupt { .. }),
+                "expected Corrupt for >64KiB record, got {err2:?}"
+            );
+        }
+        "relative_xdg_dir" => {
+            let err = gpu_faults::status().expect_err("relative XDG_RUNTIME_DIR must fail");
+            assert!(
+                matches!(err, FaultError::MissingRuntimeDir { .. }),
+                "expected MissingRuntimeDir for relative XDG_RUNTIME_DIR, got {err:?}"
+            );
+        }
+        "concurrent_records" => {
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let b = std::sync::Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    gpu_faults::record("concurrent fault").expect("record");
+                }));
+            }
+            for h in handles {
+                h.join().expect("join");
+            }
+            let st = gpu_faults::status().expect("status");
+            assert_eq!(st.recent, 8, "concurrent records must not lose updates");
+        }
         other => panic!("unknown mode: {other}"),
     }
     let _ = rt.shutdown();
@@ -148,4 +265,61 @@ fn gpu_faults_reports_corrupt_and_bad_permissions_without_safe_mode() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+fn run_hardening_mode(tag: &str, mode: &str) {
+    let dir = std::env::temp_dir().join(format!("ouro-gpuf-{tag}-{}", std::process::id()));
+    drop(fs::remove_dir_all(&dir));
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+    let out = run_gpu_faults_child(mode, &dir);
+    drop(fs::remove_dir_all(&dir));
+    assert!(
+        out.status.success(),
+        "{mode} failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn gpu_faults_rejects_symlinked_ouro_dir() {
+    run_hardening_mode("sym", "symlink_ouro_dir");
+}
+
+#[test]
+fn gpu_faults_rejects_world_writable_ouro_dir() {
+    run_hardening_mode("0777-ouro", "world_writable_ouro_dir");
+}
+
+#[test]
+fn gpu_faults_rejects_world_writable_xdg_dir() {
+    run_hardening_mode("0777-xdg", "world_writable_xdg_dir");
+}
+
+#[test]
+fn gpu_faults_rejects_fifo_without_blocking() {
+    run_hardening_mode("fifo", "fifo_fault_file");
+}
+
+#[test]
+fn gpu_faults_rejects_oversize_file_as_corrupt() {
+    run_hardening_mode("oversize", "oversize_fault_file");
+}
+
+#[test]
+fn gpu_faults_rejects_relative_xdg_runtime_dir() {
+    let out = run_gpu_faults_child("relative_xdg_dir", std::path::Path::new("relative/xdg/dir"));
+    assert!(
+        out.status.success(),
+        "relative_xdg_dir failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn gpu_faults_concurrent_records_do_not_lose_updates() {
+    run_hardening_mode("conc", "concurrent_records");
 }

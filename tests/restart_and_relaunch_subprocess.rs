@@ -143,6 +143,32 @@ fn restart_child_entry() {
             drop(relaunch(&[]));
             panic!("relaunch on deleted exe should have exited 75");
         }
+        "pre_init_restart" => {
+            exit_for_restart("pre-init gpu lost");
+        }
+        "pre_init_config" => {
+            exit_config_error("pre-init bad config");
+        }
+        "exit_flush_zero" => {
+            let rt = init(AppInfo {
+                name: "restart-zero",
+                version: "0.1.0",
+                kind: AppKind::Cli,
+            })
+            .expect("init");
+            let mut rt_cfg = RuntimeConfig::default();
+            rt_cfg.set_exit_flush_ms(0);
+            let _ = rt.apply(&LogConfig::default(), &rt_cfg).expect("apply");
+            exit_for_restart("zero flush reason");
+        }
+        #[cfg(target_os = "linux")]
+        "relaunch_named_deleted" => {
+            if std::env::var("OURO_RELAUNCH_DONE").is_err() {
+                let Err(err) = relaunch(&[("OURO_RELAUNCH_DONE", "yes")]);
+                panic!("relaunch failed: {err}");
+            }
+            println!("NAMED_DELETED_RELAUNCH_OK");
+        }
         other => panic!("unknown mode: {other}"),
     }
 }
@@ -216,6 +242,20 @@ fn relaunch_strips_gpu_and_reexec_markers() {
 }
 
 #[cfg(target_os = "linux")]
+fn output_retrying_etxtbsy(cmd: &mut Command) -> std::process::Output {
+    for _ in 0..20 {
+        match cmd.output() {
+            Ok(out) => return out,
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => panic!("run copied exe: {err}"),
+        }
+    }
+    cmd.output().expect("run copied exe after ETXTBSY retries")
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn relaunch_on_deleted_binary_exits_75() {
     let exe = std::env::current_exe().expect("exe");
@@ -223,14 +263,13 @@ fn relaunch_on_deleted_binary_exits_75() {
     drop(fs::remove_file(&copy));
     fs::copy(&exe, &copy).expect("copy");
 
-    let out = Command::new(&copy)
-        .arg("--exact")
+    let mut cmd = Command::new(&copy);
+    cmd.arg("--exact")
         .arg("restart_child_entry")
         .arg("--nocapture")
         .env("OURO_RESTART_TEST_MODE", "relaunch_deleted_exe")
-        .env("OURO_SELF_COPY", &copy)
-        .output()
-        .expect("run deleted relaunch");
+        .env("OURO_SELF_COPY", &copy);
+    let out = output_retrying_etxtbsy(&mut cmd);
     drop(fs::remove_file(&copy));
 
     assert_eq!(
@@ -241,4 +280,63 @@ fn relaunch_on_deleted_binary_exits_75() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("binary replaced"));
+}
+
+#[test]
+fn pre_init_exit_for_restart_and_config_error_write_stderr() {
+    let out_restart = run_mode("pre_init_restart", &[]);
+    assert_eq!(out_restart.status.code(), Some(75));
+    let stderr_r = String::from_utf8_lossy(&out_restart.stderr);
+    assert!(
+        stderr_r.contains("pre-init gpu lost") && stderr_r.contains("code=75"),
+        "pre-init exit_for_restart missing stderr diagnostic:\n{stderr_r}"
+    );
+
+    let out_cfg = run_mode("pre_init_config", &[]);
+    assert_eq!(out_cfg.status.code(), Some(78));
+    let stderr_c = String::from_utf8_lossy(&out_cfg.stderr);
+    assert!(
+        stderr_c.contains("pre-init bad config") && stderr_c.contains("code=78"),
+        "pre-init exit_config_error missing stderr diagnostic:\n{stderr_c}"
+    );
+}
+
+#[test]
+fn exit_flush_ms_zero_still_emits_stderr_diagnostic() {
+    let out = run_mode("exit_flush_zero", &[]);
+    assert_eq!(out.status.code(), Some(75));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("zero flush reason"),
+        "exit_flush_ms=0 missing stderr diagnostic:\n{stderr}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn relaunch_live_binary_ending_in_deleted_suffix_still_relaunches() {
+    let exe = std::env::current_exe().expect("exe");
+    let copy = std::env::temp_dir().join(format!(
+        "ouro-relaunch-live-{} (deleted)",
+        std::process::id()
+    ));
+    drop(fs::remove_file(&copy));
+    fs::copy(&exe, &copy).expect("copy");
+
+    let mut cmd = Command::new(&copy);
+    cmd.arg("--exact")
+        .arg("restart_child_entry")
+        .arg("--nocapture")
+        .env("OURO_RESTART_TEST_MODE", "relaunch_named_deleted");
+    let out = output_retrying_etxtbsy(&mut cmd);
+    drop(fs::remove_file(&copy));
+
+    assert!(
+        out.status.success(),
+        "live binary ending with ' (deleted)' should relaunch, got {:?}\nstdout: {}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("NAMED_DELETED_RELAUNCH_OK"));
 }

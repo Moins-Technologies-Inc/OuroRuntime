@@ -1,4 +1,4 @@
-//! Linux child-process spawning via the registered `ouro-proc` thread (CORE-010 R12, E14, S-B1).
+//! Process specification and pre-spawn executable / shebang / fd validation (CORE-010 R12, E14).
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -8,21 +8,14 @@ use std::os::fd::{OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread;
+use std::process::{Command, Stdio};
 
 use command_fds::{CommandFdExt, FdMapping};
-use rustix::fs::{Access, FileType};
-pub use rustix::process::Signal;
-use tokio::sync::oneshot;
+use rustix::fs::{Access, FileType, Mode, OFlags};
+use rustix::io::{Errno, FdFlags};
+use rustix::process::Signal;
 
-use crate::blocking_pool::BlockingOutcome;
 use crate::child_env;
-use crate::exec::{Exec, ThreadInfo};
-use crate::exec_shared::{AdmissionPermit, ExecShared};
-use crate::job::{Job, ReportSlot};
-use crate::tls::{PoolThreadGuard, RuntimeLogGuard};
 
 /// Kernel `BINPRM_BUF_SIZE` limit inspected for `#!` shebang lines.
 const BINPRM_BUF_SIZE: usize = 256;
@@ -52,7 +45,7 @@ pub struct FdMap {
     pub target: RawFd,
 }
 
-/// Owned child-process specification for [`Exec::spawn_process`].
+/// Owned child-process specification for [`crate::Exec::spawn_process`].
 ///
 /// Built with fluent methods so `ouro-runtime` constructs the final `std::process::Command`
 /// directly (preserving stdio pipes, `process_group`, `current_dir`, and env even when wrapping
@@ -228,47 +221,83 @@ fn check_executable_file(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn parse_shebang_interpreter(buf: &[u8]) -> Option<PathBuf> {
+fn parse_shebang_interpreter(buf: &[u8]) -> io::Result<Option<PathBuf>> {
     if !buf.starts_with(b"#!") {
-        return None;
+        return Ok(None);
     }
-    let after_hashbang = buf.get(2..)?;
+    let after_hashbang = buf.get(2..).unwrap_or_default();
     let line_end = after_hashbang
         .iter()
-        .position(|&b| b == b'\n' || b == b'\r' || b == 0)
+        .position(|&b| b == b'\n' || b == 0)
         .unwrap_or(after_hashbang.len());
-    let line = after_hashbang.get(..line_end)?;
-    let start = line.iter().position(|&b| b != b' ' && b != b'\t')?;
-    let trimmed = line.get(start..)?;
+    let line = after_hashbang.get(..line_end).unwrap_or_default();
+    let Some(start) = line.iter().position(|&b| b != b' ' && b != b'\t') else {
+        return Err(io::Error::from_raw_os_error(Errno::NOEXEC.raw_os_error()));
+    };
+    let trimmed = line.get(start..).unwrap_or_default();
     let end = trimmed
         .iter()
         .position(|&b| b == b' ' || b == b'\t')
         .unwrap_or(trimmed.len());
-    let interp = trimmed.get(..end)?;
+    let interp = trimmed.get(..end).unwrap_or_default();
     if interp.is_empty() {
-        return None;
+        return Err(io::Error::from_raw_os_error(Errno::NOEXEC.raw_os_error()));
     }
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(interp)))
+    Ok(Some(PathBuf::from(std::ffi::OsStr::from_bytes(interp))))
 }
 
-fn check_executable_and_shebang(path: &Path) -> io::Result<()> {
-    check_executable_file(path)?;
-    // Execute-only unreadable binaries skip the shebang check (CORE-010 §1).
-    if let Ok(mut file) = File::open(path) {
-        let mut buf = [0_u8; BINPRM_BUF_SIZE];
-        if let Ok(n) = file.read(&mut buf)
-            && let Some(interp) = parse_shebang_interpreter(buf.get(..n).unwrap_or_default())
-        {
-            check_executable_file(&interp)?;
+fn check_executable_and_shebang(path: &Path, current_dir: Option<&Path>) -> io::Result<()> {
+    rustix::fs::access(path, Access::EXEC_OK).map_err(io::Error::from)?;
+    match rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            let st = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
+            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "program is not a regular file",
+                ));
+            }
+            let mut file = File::from(fd);
+            let mut buf = [0_u8; BINPRM_BUF_SIZE];
+            let n = file.read(&mut buf)?;
+            if let Some(interp) = parse_shebang_interpreter(buf.get(..n).unwrap_or_default())? {
+                let resolved = if interp.is_relative() {
+                    match current_dir {
+                        Some(dir) => dir.join(&interp),
+                        None => interp,
+                    }
+                } else {
+                    interp
+                };
+                check_executable_file(&resolved)?;
+            }
+            Ok(())
         }
+        Err(Errno::ACCESS) => {
+            // Execute-only unreadable binaries skip the shebang check (CORE-010 §1).
+            let st = rustix::fs::stat(path).map_err(io::Error::from)?;
+            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "program is not a regular file",
+                ));
+            }
+            Ok(())
+        }
+        Err(err) => Err(io::Error::from(err)),
     }
-    Ok(())
 }
 
-fn validate_and_build_command(spec: ProcessSpec) -> io::Result<Command> {
+pub(super) fn validate_and_build_command(
+    spec: ProcessSpec,
+) -> io::Result<(Command, Vec<&'static str>)> {
     let mut seen_targets = HashSet::with_capacity(spec.fds.len());
     for map in &spec.fds {
-        if map.target < 3 {
+        if map.target < 3 || map.target == i32::MAX {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "FdMap target must be >= 3",
@@ -302,7 +331,7 @@ fn validate_and_build_command(spec: ProcessSpec) -> io::Result<Command> {
                 "program must be an absolute path when parent_death_signal is set",
             ));
         }
-        check_executable_and_shebang(prog_path)?;
+        check_executable_and_shebang(prog_path, spec.current_dir.as_deref())?;
 
         let mut c = Command::new("/usr/bin/setpriv");
         c.arg("--pdeathsig")
@@ -349,193 +378,26 @@ fn validate_and_build_command(spec: ProcessSpec) -> io::Result<Command> {
             }
         }
     }
-    if !spec.env_clear {
-        child_env::sanitize(&mut cmd);
-    }
+    let stripped = if spec.env_clear {
+        Vec::new()
+    } else {
+        child_env::sanitize_and_list(&mut cmd)
+    };
 
     if !spec.fds.is_empty() {
-        let mappings: Vec<FdMapping> = spec
-            .fds
-            .into_iter()
-            .map(|m| FdMapping {
+        let mut mappings = Vec::with_capacity(spec.fds.len());
+        for m in spec.fds {
+            rustix::io::fcntl_setfd(&m.fd, FdFlags::CLOEXEC).map_err(io::Error::from)?;
+            mappings.push(FdMapping {
                 parent_fd: m.fd,
                 child_fd: m.target,
-            })
-            .collect();
+            });
+        }
         cmd.fd_mappings(mappings)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     }
 
-    Ok(cmd)
-}
-
-pub(crate) struct ProcRequest {
-    name: &'static str,
-    spec: ProcessSpec,
-    slot: Arc<ReportSlot<io::Result<Child>>>,
-    tx: oneshot::Sender<BlockingOutcome>,
-    _permit: AdmissionPermit,
-}
-
-enum ProcWorkerState {
-    Idle,
-    Running(mpsc::Sender<ProcRequest>),
-    Closed,
-}
-
-pub(crate) struct ProcWorkerSlot {
-    state: Mutex<ProcWorkerState>,
-}
-
-impl ProcWorkerSlot {
-    pub(crate) fn new() -> Self {
-        Self {
-            state: Mutex::new(ProcWorkerState::Idle),
-        }
-    }
-
-    pub(crate) fn close(&self) {
-        let old = {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            core::mem::replace(&mut *guard, ProcWorkerState::Closed)
-        };
-        drop(old);
-    }
-}
-
-struct ProcExitGuard {
-    id: u64,
-    shared: Arc<ExecShared>,
-}
-
-impl Drop for ProcExitGuard {
-    fn drop(&mut self) {
-        self.shared.unregister_dedicated(self.id);
-    }
-}
-
-fn get_or_start_proc_sender(
-    shared: &Arc<ExecShared>,
-) -> Result<Option<mpsc::Sender<ProcRequest>>, io::Error> {
-    let maybe_rx = {
-        let mut guard = shared
-            .proc_worker
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &*guard {
-            ProcWorkerState::Running(tx) => return Ok(Some(tx.clone())),
-            ProcWorkerState::Closed => return Ok(None),
-            ProcWorkerState::Idle => {
-                let (tx, rx) = mpsc::channel::<ProcRequest>();
-                *guard = ProcWorkerState::Running(tx.clone());
-                (tx, rx)
-            }
-        }
-    };
-
-    let (tx, rx) = maybe_rx;
-    let info = ThreadInfo {
-        name: "ouro-proc".to_owned(),
-        role: "proc",
-    };
-    let Some(reg_id) = shared.register_dedicated(info) else {
-        shared.proc_worker.close();
-        return Ok(None);
-    };
-
-    let shared_for_thread = Arc::clone(shared);
-    let spawned = thread::Builder::new()
-        .name("ouro-proc".to_owned())
-        .spawn(move || {
-            let _pool_guard = PoolThreadGuard::enter();
-            let _exit_guard = ProcExitGuard {
-                id: reg_id,
-                shared: shared_for_thread,
-            };
-            while let Ok(req) = rx.recv() {
-                let res = validate_and_build_command(req.spec).and_then(|mut cmd| cmd.spawn());
-                if let Ok(ref child) = res
-                    && let Some(_log_guard) = RuntimeLogGuard::try_enter()
-                {
-                    tracing::debug!(pid = child.id(), job = req.name, "child process spawned");
-                }
-                req.slot.deliver(res);
-                if let Err(outcome) = req.tx.send(BlockingOutcome::Completed)
-                    && let Some(_log_guard) = RuntimeLogGuard::try_enter()
-                {
-                    tracing::trace!(job = req.name, ?outcome, "spawn_process receiver detached");
-                }
-            }
-        });
-
-    match spawned {
-        Ok(_jh) => Ok(Some(tx)),
-        Err(err) => {
-            shared.unregister_dedicated(reg_id);
-            let old = {
-                let mut guard = shared
-                    .proc_worker
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if matches!(*guard, ProcWorkerState::Running(_)) {
-                    core::mem::replace(&mut *guard, ProcWorkerState::Idle)
-                } else {
-                    ProcWorkerState::Idle
-                }
-            };
-            drop(old);
-            Err(err)
-        }
-    }
-}
-
-impl Exec {
-    /// Spawn a child process on the registered dedicated `ouro-proc` thread (R12, E14, S-B1).
-    ///
-    /// `ouro-proc` is created lazily on the first call, listed in [`Exec::threads`], and lives
-    /// until [`crate::Runtime::shutdown`] so Linux `PR_SET_PDEATHSIG` stays valid past blocking
-    /// pool keepalive expiry.
-    pub fn spawn_process(&self, name: &'static str, spec: ProcessSpec) -> Job<io::Result<Child>> {
-        let Some(permit) = AdmissionPermit::try_acquire(&self.inner.shared) else {
-            return Job::shutting_down(name);
-        };
-
-        let slot = ReportSlot::new();
-        let (tx, rx) = oneshot::channel();
-        let shared = Arc::clone(&self.inner.shared);
-
-        match get_or_start_proc_sender(&shared) {
-            Ok(Some(proc_tx)) => {
-                let req = ProcRequest {
-                    name,
-                    spec,
-                    slot: Arc::clone(&slot),
-                    tx,
-                    _permit: permit,
-                };
-                if let Err(send_err) = proc_tx.send(req) {
-                    drop(send_err);
-                    return Job::shutting_down(name);
-                }
-                Job::from_oneshot(name, rx, slot, shared)
-            }
-            Ok(None) => Job::shutting_down(name),
-            Err(err) => {
-                slot.deliver(Err(err));
-                if let Err(outcome) = tx.send(BlockingOutcome::Completed)
-                    && let Some(_log_guard) = RuntimeLogGuard::try_enter()
-                {
-                    tracing::trace!(job = name, ?outcome, "spawn_process receiver detached");
-                }
-                Job::from_oneshot(name, rx, slot, shared)
-            }
-        }
-    }
+    Ok((cmd, stripped))
 }
 
 #[cfg(test)]
@@ -545,13 +407,21 @@ mod tests {
     #[test]
     fn parse_shebang_extracts_interpreter() {
         assert_eq!(
-            parse_shebang_interpreter(b"#!/bin/sh -e\necho hi\n"),
+            parse_shebang_interpreter(b"#!/bin/sh -e\necho hi\n").expect("parse"),
             Some(PathBuf::from("/bin/sh"))
         );
         assert_eq!(
-            parse_shebang_interpreter(b"#!  /usr/bin/env python3\n"),
+            parse_shebang_interpreter(b"#!  /usr/bin/env python3\n").expect("parse"),
             Some(PathBuf::from("/usr/bin/env"))
         );
-        assert_eq!(parse_shebang_interpreter(b"\x7fELF"), None);
+        assert_eq!(
+            parse_shebang_interpreter(b"#!/bin/sh\r\n").expect("parse"),
+            Some(PathBuf::from("/bin/sh\r"))
+        );
+        assert_eq!(parse_shebang_interpreter(b"\x7fELF").expect("parse"), None);
+        let err = parse_shebang_interpreter(b"#!\n").expect_err("empty shebang must fail");
+        assert_eq!(err.raw_os_error(), Some(Errno::NOEXEC.raw_os_error()));
+        let err_ws = parse_shebang_interpreter(b"#!   \t\n").expect_err("ws shebang must fail");
+        assert_eq!(err_ws.raw_os_error(), Some(Errno::NOEXEC.raw_os_error()));
     }
 }

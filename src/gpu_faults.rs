@@ -1,16 +1,19 @@
 //! Linux GPU-fault sliding-window counter (`$XDG_RUNTIME_DIR/ouro/<app>.gpu-faults`, CORE-010 acceptance 22).
 
 use std::ffi::CString;
-use std::os::fd::AsFd;
+use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ouro_config::fs::{
-    Dir, Durability, Expect, FsError, FsOps, Mode, ModeSpec, OFlags, OwnerSpec, RealFs,
-    ResolveFlags, WriteOpts, atomic_replace,
+    Dir, Durability, Expect, FlockOperation, FsError, FsOps, FsUnsafeRule, Mode, ModeSpec, OFlags,
+    OwnerSpec, RealFs, ResolveFlags, Stat, WriteOpts, atomic_replace,
 };
 use rustix::fs::FileType;
+use rustix::io::Errno;
 
 use crate::error::Trace;
 use crate::errors::FaultError;
@@ -46,10 +49,15 @@ pub struct FaultStatus {
 }
 
 fn warn_invalid_once(path: &Path, reason: &'static str) {
+    if !tracing::dispatcher::has_been_set() {
+        return;
+    }
+    let Some(_log_guard) = RuntimeLogGuard::try_enter() else {
+        return;
+    };
     if WARNED_INVALID
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
-        && let Some(_log_guard) = RuntimeLogGuard::try_enter()
     {
         tracing::warn!(
             path = %path.display(),
@@ -89,81 +97,310 @@ fn validate_app_filename(app: &str) -> Result<CString, FaultError> {
 
 fn map_fs_error(path: PathBuf, err: FsError, expected_uid: u32) -> FaultError {
     match err {
-        FsError::Unsafe { .. } => {
-            warn_invalid_once(&path, "unsafe path or foreign owner");
-            FaultError::Ownership {
+        FsError::Unsafe { rule, .. } => match rule {
+            FsUnsafeRule::UntrustedOwner { uid } => {
+                warn_invalid_once(&path, "foreign owner");
+                FaultError::Ownership {
+                    path,
+                    owner_uid: uid,
+                    expected_uid,
+                    trace: Trace::capture(),
+                }
+            }
+            FsUnsafeRule::OwnerMismatch => {
+                warn_invalid_once(&path, "owner mismatch");
+                FaultError::Ownership {
+                    path,
+                    owner_uid: u32::MAX,
+                    expected_uid,
+                    trace: Trace::capture(),
+                }
+            }
+            FsUnsafeRule::OpenToOthers { mode } => {
+                warn_invalid_once(&path, "unexpected permissions");
+                FaultError::Permission {
+                    path,
+                    mode,
+                    trace: Trace::capture(),
+                }
+            }
+            FsUnsafeRule::SymlinkOrMagicLink => {
+                warn_invalid_once(&path, "symlink or magic link");
+                FaultError::Corrupt {
+                    path,
+                    reason: "symlink or magic link",
+                    trace: Trace::capture(),
+                }
+            }
+            FsUnsafeRule::NotRegularFile => {
+                warn_invalid_once(&path, "not a regular file");
+                FaultError::Corrupt {
+                    path,
+                    reason: "not a regular file",
+                    trace: Trace::capture(),
+                }
+            }
+            FsUnsafeRule::NotDirectory => {
+                warn_invalid_once(&path, "not a directory");
+                FaultError::Corrupt {
+                    path,
+                    reason: "not a directory",
+                    trace: Trace::capture(),
+                }
+            }
+            FsUnsafeRule::HardLinked => {
+                warn_invalid_once(&path, "hard-linked file");
+                FaultError::Corrupt {
+                    path,
+                    reason: "hard-linked file",
+                    trace: Trace::capture(),
+                }
+            }
+            FsUnsafeRule::TempReplaced => {
+                warn_invalid_once(&path, "staged temp replaced");
+                FaultError::Corrupt {
+                    path,
+                    reason: "staged temp replaced",
+                    trace: Trace::capture(),
+                }
+            }
+            FsUnsafeRule::EscapedRoot => {
+                warn_invalid_once(&path, "path escaped root");
+                FaultError::Corrupt {
+                    path,
+                    reason: "path escaped root",
+                    trace: Trace::capture(),
+                }
+            }
+            FsUnsafeRule::AbsolutePath
+            | FsUnsafeRule::ParentTraversal
+            | FsUnsafeRule::NulByte
+            | FsUnsafeRule::InvalidName
+            | FsUnsafeRule::ExpectedAbsolutePath
+            | FsUnsafeRule::UncheckedDir
+            | FsUnsafeRule::RootUserDir => FaultError::Io {
                 path,
-                owner_uid: u32::MAX,
-                expected_uid,
+                source: io::Error::new(io::ErrorKind::InvalidInput, rule.to_string()),
+                trace: Trace::capture(),
+            },
+        },
+        FsError::Io { source, .. }
+        | FsError::Permission { source, .. }
+        | FsError::Lock { source, .. } => FaultError::Io {
+            path,
+            source,
+            trace: Trace::capture(),
+        },
+        FsError::ModeMismatch { actual, .. } => {
+            warn_invalid_once(&path, "unexpected permissions");
+            FaultError::Permission {
+                path,
+                mode: actual,
                 trace: Trace::capture(),
             }
         }
+        FsError::CommittedUnverified { source, .. } => map_fs_error(path, *source, expected_uid),
         other => FaultError::Io {
             path,
-            source: std::io::Error::other(other.to_string()),
+            source: io::Error::other(other.to_string()),
             trace: Trace::capture(),
         },
     }
 }
 
-fn read_validated_timestamps<F: FsOps>(
-    fs: &F,
-    dir: &Dir,
-    file_name: &CString,
-    full_path: &Path,
-) -> Result<Vec<u64>, FaultError> {
-    let expected_uid = fs.geteuid();
-    let Some(stat) = fs
-        .fstatat_nofollow(dir.as_fd(), file_name.as_c_str())
-        .map_err(|source| FaultError::Io {
-            path: full_path.to_path_buf(),
-            source,
-            trace: Trace::capture(),
-        })?
-    else {
-        return Ok(Vec::new());
-    };
+fn is_symlink_or_notdir(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(code)
+            if code == Errno::LOOP.raw_os_error() || code == Errno::NOTDIR.raw_os_error()
+    )
+}
 
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-        warn_invalid_once(full_path, "not a regular file");
-        return Err(FaultError::Corrupt {
-            path: full_path.to_path_buf(),
-            reason: "not a regular file",
+fn open_validated_runtime_dir<F: FsOps>(fs: &F, runtime_dir: &Path) -> Result<OwnedFd, FaultError> {
+    if !runtime_dir.is_absolute() {
+        return Err(FaultError::MissingRuntimeDir {
             trace: Trace::capture(),
         });
     }
-    if stat.st_uid != expected_uid {
-        warn_invalid_once(full_path, "foreign owner");
+    let c_dir =
+        CString::new(runtime_dir.as_os_str().as_bytes()).map_err(|_nul| FaultError::Io {
+            path: runtime_dir.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in XDG_RUNTIME_DIR"),
+            trace: Trace::capture(),
+        })?;
+    let fd = fs
+        .openat2(
+            rustix::fs::CWD,
+            c_dir.as_c_str(),
+            OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+        )
+        .map_err(|source| {
+            if is_symlink_or_notdir(&source) {
+                warn_invalid_once(runtime_dir, "unsafe runtime directory");
+                FaultError::Corrupt {
+                    path: runtime_dir.to_path_buf(),
+                    reason: "unsafe runtime directory",
+                    trace: Trace::capture(),
+                }
+            } else {
+                FaultError::Io {
+                    path: runtime_dir.to_path_buf(),
+                    source,
+                    trace: Trace::capture(),
+                }
+            }
+        })?;
+    let st = fs.fstat(fd.as_fd()).map_err(|source| FaultError::Io {
+        path: runtime_dir.to_path_buf(),
+        source,
+        trace: Trace::capture(),
+    })?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+        warn_invalid_once(runtime_dir, "runtime dir is not a directory");
+        return Err(FaultError::Corrupt {
+            path: runtime_dir.to_path_buf(),
+            reason: "runtime dir is not a directory",
+            trace: Trace::capture(),
+        });
+    }
+    let expected_uid = fs.geteuid();
+    if st.st_uid != expected_uid {
+        warn_invalid_once(runtime_dir, "foreign runtime directory owner");
         return Err(FaultError::Ownership {
-            path: full_path.to_path_buf(),
-            owner_uid: stat.st_uid,
+            path: runtime_dir.to_path_buf(),
+            owner_uid: st.st_uid,
             expected_uid,
             trace: Trace::capture(),
         });
     }
-    let mode = stat.st_mode & 0o7777;
-    if mode != REQUIRED_FILE_MODE {
-        warn_invalid_once(full_path, "unexpected permissions");
+    let mode = st.st_mode & 0o7777;
+    if (mode & 0o077) != 0 {
+        warn_invalid_once(runtime_dir, "runtime directory open to others");
         return Err(FaultError::Permission {
-            path: full_path.to_path_buf(),
+            path: runtime_dir.to_path_buf(),
             mode,
             trace: Trace::capture(),
         });
     }
+    Ok(fd)
+}
 
-    let fd = fs
-        .openat2(
-            dir.as_fd(),
-            file_name.as_c_str(),
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::empty(),
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
-        )
-        .map_err(|source| FaultError::Io {
-            path: full_path.to_path_buf(),
-            source,
+fn validate_ouro_dir_fd<F: FsOps>(
+    fs: &F,
+    fd: BorrowedFd<'_>,
+    ouro_dir: &Path,
+) -> Result<Stat, FaultError> {
+    let st = fs.fstat(fd).map_err(|source| FaultError::Io {
+        path: ouro_dir.to_path_buf(),
+        source,
+        trace: Trace::capture(),
+    })?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+        warn_invalid_once(ouro_dir, "ouro path is not a directory");
+        return Err(FaultError::Corrupt {
+            path: ouro_dir.to_path_buf(),
+            reason: "ouro path is not a directory",
             trace: Trace::capture(),
-        })?;
+        });
+    }
+    let expected_uid = fs.geteuid();
+    if st.st_uid != expected_uid {
+        warn_invalid_once(ouro_dir, "foreign ouro directory owner");
+        return Err(FaultError::Ownership {
+            path: ouro_dir.to_path_buf(),
+            owner_uid: st.st_uid,
+            expected_uid,
+            trace: Trace::capture(),
+        });
+    }
+    let mode = st.st_mode & 0o7777;
+    if (mode & 0o022) != 0 {
+        warn_invalid_once(ouro_dir, "ouro directory writable by others");
+        return Err(FaultError::Permission {
+            path: ouro_dir.to_path_buf(),
+            mode,
+            trace: Trace::capture(),
+        });
+    }
+    Ok(st)
+}
+
+fn open_ouro_beneath<F: FsOps>(
+    fs: &F,
+    rt_fd: BorrowedFd<'_>,
+    ouro_dir: &Path,
+) -> Result<Option<(OwnedFd, Stat)>, FaultError> {
+    let fd = match fs.openat2(
+        rt_fd,
+        c"ouro",
+        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    ) {
+        Ok(fd) => fd,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) if is_symlink_or_notdir(&source) => {
+            warn_invalid_once(ouro_dir, "unsafe ouro directory");
+            return Err(FaultError::Corrupt {
+                path: ouro_dir.to_path_buf(),
+                reason: "unsafe ouro directory",
+                trace: Trace::capture(),
+            });
+        }
+        Err(source) => {
+            return Err(FaultError::Io {
+                path: ouro_dir.to_path_buf(),
+                source,
+                trace: Trace::capture(),
+            });
+        }
+    };
+    let st = validate_ouro_dir_fd(fs, fd.as_fd(), ouro_dir)?;
+    Ok(Some((fd, st)))
+}
+
+fn read_validated_timestamps<F: FsOps>(
+    fs: &F,
+    dir_fd: BorrowedFd<'_>,
+    file_name: &CString,
+    full_path: &Path,
+) -> Result<Vec<u64>, FaultError> {
+    let expected_uid = fs.geteuid();
+    let fd = match fs.openat2(
+        dir_fd,
+        file_name.as_c_str(),
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    ) {
+        Ok(fd) => fd,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source)
+            if matches!(
+                source.raw_os_error(),
+                Some(code)
+                    if code == Errno::LOOP.raw_os_error()
+                        || code == Errno::ISDIR.raw_os_error()
+                        || code == Errno::NXIO.raw_os_error()
+            ) =>
+        {
+            warn_invalid_once(full_path, "not a regular file");
+            return Err(FaultError::Corrupt {
+                path: full_path.to_path_buf(),
+                reason: "not a regular file",
+                trace: Trace::capture(),
+            });
+        }
+        Err(source) => {
+            return Err(FaultError::Io {
+                path: full_path.to_path_buf(),
+                source,
+                trace: Trace::capture(),
+            });
+        }
+    };
 
     let fd_stat = fs.fstat(fd.as_fd()).map_err(|source| FaultError::Io {
         path: full_path.to_path_buf(),
@@ -196,14 +433,33 @@ fn read_validated_timestamps<F: FsOps>(
             trace: Trace::capture(),
         });
     }
+    if u64::try_from(fd_stat.st_size).unwrap_or(u64::MAX) > MAX_FAULT_FILE_BYTES {
+        warn_invalid_once(full_path, "file too large");
+        return Err(FaultError::Corrupt {
+            path: full_path.to_path_buf(),
+            reason: "file too large",
+            trace: Trace::capture(),
+        });
+    }
 
     let mut bytes = Vec::new();
-    fs.read_to_end(fd.as_fd(), &mut bytes, MAX_FAULT_FILE_BYTES)
-        .map_err(|source| FaultError::Io {
+    if let Err(source) = fs.read_to_end(fd.as_fd(), &mut bytes, MAX_FAULT_FILE_BYTES) {
+        if source.kind() == io::ErrorKind::FileTooLarge
+            || source.raw_os_error() == Some(Errno::FBIG.raw_os_error())
+        {
+            warn_invalid_once(full_path, "file too large");
+            return Err(FaultError::Corrupt {
+                path: full_path.to_path_buf(),
+                reason: "file too large",
+                trace: Trace::capture(),
+            });
+        }
+        return Err(FaultError::Io {
             path: full_path.to_path_buf(),
             source,
             trace: Trace::capture(),
-        })?;
+        });
+    }
 
     let Ok(text) = std::str::from_utf8(&bytes) else {
         warn_invalid_once(full_path, "invalid utf-8");
@@ -238,6 +494,29 @@ fn filter_window(timestamps: Vec<u64>, now: u64, window_s: u32) -> Vec<u64> {
     timestamps.into_iter().filter(|&ts| ts >= cutoff).collect()
 }
 
+struct DirFlockGuard<'a, F: FsOps> {
+    fs: &'a F,
+    fd: BorrowedFd<'a>,
+}
+
+impl<'a, F: FsOps> DirFlockGuard<'a, F> {
+    fn lock(fs: &'a F, fd: BorrowedFd<'a>, path: &Path) -> Result<Self, FaultError> {
+        fs.flock(fd, FlockOperation::LockExclusive)
+            .map_err(|source| FaultError::Io {
+                path: path.to_path_buf(),
+                source,
+                trace: Trace::capture(),
+            })?;
+        Ok(Self { fs, fd })
+    }
+}
+
+impl<F: FsOps> Drop for DirFlockGuard<'_, F> {
+    fn drop(&mut self) {
+        drop(self.fs.flock(self.fd, FlockOperation::Unlock));
+    }
+}
+
 fn status_with_fs<F: FsOps>(
     fs: &F,
     runtime_dir: &Path,
@@ -250,18 +529,15 @@ fn status_with_fs<F: FsOps>(
     let ouro_dir = runtime_dir.join("ouro");
     let full_path = ouro_dir.join(format!("{app_name}.gpu-faults"));
 
-    let dir = match Dir::open_user(fs, &ouro_dir) {
-        Ok(d) => d,
-        Err(FsError::NotFound { .. }) => {
-            return Ok(FaultStatus {
-                recent: 0,
-                safe_mode: false,
-            });
-        }
-        Err(err) => return Err(map_fs_error(ouro_dir, err, fs.geteuid())),
+    let rt_fd = open_validated_runtime_dir(fs, runtime_dir)?;
+    let Some((ouro_fd, _ouro_st)) = open_ouro_beneath(fs, rt_fd.as_fd(), &ouro_dir)? else {
+        return Ok(FaultStatus {
+            recent: 0,
+            safe_mode: false,
+        });
     };
 
-    let timestamps = read_validated_timestamps(fs, &dir, &file_name, &full_path)?;
+    let timestamps = read_validated_timestamps(fs, ouro_fd.as_fd(), &file_name, &full_path)?;
     let kept = filter_window(timestamps, now, window_s);
     let recent = u32::try_from(kept.len()).unwrap_or(u32::MAX);
     Ok(FaultStatus {
@@ -283,10 +559,35 @@ fn record_with_fs<F: FsOps>(
     let ouro_dir = runtime_dir.join("ouro");
     let full_path = ouro_dir.join(format!("{app_name}.gpu-faults"));
 
-    let dir = Dir::create_user(fs, &ouro_dir, ModeSpec::Exact(0o700))
-        .map_err(|err| map_fs_error(ouro_dir.clone(), err, fs.geteuid()))?;
+    let rt_fd = open_validated_runtime_dir(fs, runtime_dir)?;
+    let dir = match Dir::create_user(fs, &ouro_dir, ModeSpec::Exact(0o700)) {
+        Ok(d) => d,
+        Err(FsError::Exists { .. }) => Dir::open_user(fs, &ouro_dir)
+            .map_err(|err| map_fs_error(ouro_dir.clone(), err, fs.geteuid()))?,
+        Err(err) => return Err(map_fs_error(ouro_dir.clone(), err, fs.geteuid())),
+    };
 
-    let existing = read_validated_timestamps(fs, &dir, &file_name, &full_path)?;
+    let dir_st = validate_ouro_dir_fd(fs, dir.as_fd(), &ouro_dir)?;
+    let Some((_ouro_fd, ouro_st)) = open_ouro_beneath(fs, rt_fd.as_fd(), &ouro_dir)? else {
+        warn_invalid_once(&ouro_dir, "ouro directory vanished");
+        return Err(FaultError::Corrupt {
+            path: ouro_dir,
+            reason: "ouro directory vanished",
+            trace: Trace::capture(),
+        });
+    };
+    if (dir_st.st_dev, dir_st.st_ino) != (ouro_st.st_dev, ouro_st.st_ino) {
+        warn_invalid_once(&ouro_dir, "ouro directory replaced");
+        return Err(FaultError::Corrupt {
+            path: ouro_dir,
+            reason: "ouro directory replaced",
+            trace: Trace::capture(),
+        });
+    }
+
+    let _rmw_lock = DirFlockGuard::lock(fs, dir.as_fd(), &ouro_dir)?;
+
+    let existing = read_validated_timestamps(fs, dir.as_fd(), &file_name, &full_path)?;
     let mut kept = filter_window(existing, now, window_s);
     kept.push(now);
 
@@ -326,7 +627,7 @@ fn runtime_dir_from_env() -> Result<PathBuf, FaultError> {
             trace: Trace::capture(),
         });
     };
-    if raw.is_empty() {
+    if raw.is_empty() || !Path::new(&raw).is_absolute() {
         return Err(FaultError::MissingRuntimeDir {
             trace: Trace::capture(),
         });
@@ -371,13 +672,11 @@ pub fn status() -> Result<FaultStatus, FaultError> {
 mod tests {
     use super::*;
     use std::ffi::CStr;
-    use std::io;
-    use std::os::fd::{BorrowedFd, OwnedFd};
     use std::os::unix::fs::PermissionsExt;
 
-    use ouro_config::fs::{FlockOperation, Gid, RenameFlags, Stat, Uid};
+    use ouro_config::fs::{Gid, RenameFlags, Uid};
 
-    /// Test double wrapping `RealFs` that reports a foreign uid on the fault file's stat.
+    /// Test double wrapping `RealFs` that reports a foreign uid on regular files' `fstat`.
     struct ForeignFileUidFs {
         foreign_uid: u32,
     }
@@ -411,9 +710,13 @@ mod tests {
         }
 
         fn fstatat_nofollow(&self, dir: BorrowedFd<'_>, name: &CStr) -> io::Result<Option<Stat>> {
-            let mut st = RealFs.fstatat_nofollow(dir, name)?;
-            if let Some(ref mut s) = st {
-                s.st_uid = self.foreign_uid;
+            RealFs.fstatat_nofollow(dir, name)
+        }
+
+        fn fstat(&self, fd: BorrowedFd<'_>) -> io::Result<Stat> {
+            let mut st = RealFs.fstat(fd)?;
+            if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile {
+                st.st_uid = self.foreign_uid;
             }
             Ok(st)
         }

@@ -112,8 +112,8 @@ macro_rules! main_init {
     ($kind:expr $(,)?) => {
         $crate::__private::run_pre_thread_hooks(
             $crate::AppInfo {
-                name: env!("CARGO_PKG_NAME"),
-                version: env!("CARGO_PKG_VERSION"),
+                name: ::core::env!("CARGO_PKG_NAME"),
+                version: ::core::env!("CARGO_PKG_VERSION"),
                 kind: $kind,
             },
             &[],
@@ -122,8 +122,8 @@ macro_rules! main_init {
     ($kind:expr, pre_thread = [$($hook:path),* $(,)?] $(,)?) => {
         $crate::__private::run_pre_thread_hooks(
             $crate::AppInfo {
-                name: env!("CARGO_PKG_NAME"),
-                version: env!("CARGO_PKG_VERSION"),
+                name: ::core::env!("CARGO_PKG_NAME"),
+                version: ::core::env!("CARGO_PKG_VERSION"),
                 kind: $kind,
             },
             &[$($hook),*],

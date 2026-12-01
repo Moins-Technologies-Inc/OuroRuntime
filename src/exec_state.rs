@@ -568,6 +568,9 @@ fn finish_external_shutdown(inner: Arc<ExecInner>) -> ShutdownReport {
             }
         };
 
+        #[cfg(target_os = "linux")]
+        inner.shared.proc_worker.join();
+
         // B5: publish ExecState::ShutDown(report) and wake all waiters BEFORE any tracing logs.
         {
             let mut st = s

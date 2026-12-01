@@ -385,13 +385,14 @@ impl<R> Job<R> {
         name: &'static str,
         rx: oneshot::Receiver<BlockingOutcome>,
         slot: Arc<ReportSlot<R>>,
+        explicit_abort: Arc<AtomicBool>,
         shared: Arc<ExecShared>,
     ) -> Self {
         Self {
             inner: JobInner::Live {
                 handle: JobHandle::Oneshot { rx },
                 slot,
-                explicit_abort: Arc::new(AtomicBool::new(false)),
+                explicit_abort,
                 shared,
             },
             name,

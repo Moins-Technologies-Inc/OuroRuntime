@@ -24,14 +24,31 @@ fn bounded_log_and_flush(reason: &'static str, code: i32, msg: &'static str) -> 
     // Ensure we have a sane default even if RuntimeConfig defaults ever change.
     let _ = RuntimeConfig::default;
 
+    let budget = Duration::from_millis(u64::from(flush_ms));
+    if budget.is_zero() {
+        drop(writeln!(
+            std::io::stderr(),
+            "ouro-runtime: {msg}: reason={reason} code={code}"
+        ));
+        drop(std::io::stderr().flush());
+        std::process::exit(code);
+    }
+
     let pair = Arc::new((Mutex::new(false), Condvar::new()));
     let pair_worker = Arc::clone(&pair);
 
     let spawned = thread::Builder::new()
         .name("ouro-exit-flush".to_owned())
         .spawn(move || {
-            if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
-                tracing::error!(reason, code, flush_ms, "{msg}");
+            if tracing::dispatcher::has_been_set() {
+                if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
+                    tracing::error!(reason, code, flush_ms, "{msg}");
+                }
+            } else {
+                drop(writeln!(
+                    std::io::stderr(),
+                    "ouro-runtime: {msg}: reason={reason} code={code}"
+                ));
             }
             drop(std::io::stderr().flush());
             let (lock, cv) = &*pair_worker;
@@ -43,28 +60,25 @@ fn bounded_log_and_flush(reason: &'static str, code: i32, msg: &'static str) -> 
         });
 
     if spawned.is_ok() {
-        let budget = Duration::from_millis(u64::from(flush_ms));
-        if !budget.is_zero() {
-            let deadline = Instant::now().checked_add(budget);
-            let (lock, cv) = &*pair;
-            let mut done = lock
-                .lock()
+        let deadline = Instant::now().checked_add(budget);
+        let (lock, cv) = &*pair;
+        let mut done = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*done {
+            let Some(dl) = deadline else {
+                break;
+            };
+            let now = Instant::now();
+            if now >= dl {
+                break;
+            }
+            let (guard, wait_res) = cv
+                .wait_timeout(done, dl.saturating_duration_since(now))
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while !*done {
-                let Some(dl) = deadline else {
-                    break;
-                };
-                let now = Instant::now();
-                if now >= dl {
-                    break;
-                }
-                let (guard, wait_res) = cv
-                    .wait_timeout(done, dl.saturating_duration_since(now))
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                done = guard;
-                if wait_res.timed_out() {
-                    break;
-                }
+            done = guard;
+            if wait_res.timed_out() {
+                break;
             }
         }
     } else {

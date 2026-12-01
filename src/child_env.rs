@@ -35,6 +35,20 @@ pub const REEXEC_MARKER: &str = "OURO_INIT_REEXEC";
 /// child_env::sanitize(&mut cmd);
 /// ```
 pub fn sanitize(cmd: &mut Command) {
+    let _ = sanitize_and_list(cmd);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn sanitize_and_list(cmd: &mut Command) -> Vec<&'static str> {
+    sanitize_inner(cmd)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sanitize_and_list(cmd: &mut Command) -> Vec<&'static str> {
+    sanitize_inner(cmd)
+}
+
+fn sanitize_inner(cmd: &mut Command) -> Vec<&'static str> {
     let explicit: HashSet<&OsStr> = cmd.get_envs().filter_map(|(k, v)| v.map(|_| k)).collect();
 
     let to_remove: Vec<&'static str> = GPU_ENV_VARS
@@ -44,9 +58,10 @@ pub fn sanitize(cmd: &mut Command) {
         .filter(|name| !explicit.contains(OsStr::new(name)))
         .collect();
 
-    for name in to_remove {
+    for &name in &to_remove {
         cmd.env_remove(name);
     }
+    to_remove
 }
 
 #[cfg(test)]

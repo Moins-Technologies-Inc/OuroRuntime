@@ -28,6 +28,7 @@ pub fn relaunch(set: &[(&str, &str)]) -> Result<Infallible, RelaunchError> {
             .as_os_str()
             .as_encoded_bytes()
             .ends_with(b" (deleted)")
+        && rustix::fs::stat("/proc/self/exe").map_or(true, |st| st.st_nlink == 0)
     {
         exit_for_restart("binary replaced");
     }
