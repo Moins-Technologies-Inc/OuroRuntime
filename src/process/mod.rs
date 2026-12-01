@@ -36,30 +36,36 @@ enum ProcWorkerState {
     Closed,
 }
 
+struct ProcWorkerInner {
+    state: ProcWorkerState,
+    join_handle: Option<thread::JoinHandle<()>>,
+}
+
 pub(crate) struct ProcWorkerSlot {
-    state: Mutex<ProcWorkerState>,
+    inner: Mutex<ProcWorkerInner>,
     cv: Condvar,
-    join_handle: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl ProcWorkerSlot {
     pub(crate) fn new() -> Self {
         Self {
-            state: Mutex::new(ProcWorkerState::Idle),
+            inner: Mutex::new(ProcWorkerInner {
+                state: ProcWorkerState::Idle,
+                join_handle: None,
+            }),
             cv: Condvar::new(),
-            join_handle: Mutex::new(None),
         }
     }
 
     pub(crate) fn close(&self) {
         let old = {
             let mut guard = self
-                .state
+                .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match &mut *guard {
+            match &mut guard.state {
                 ProcWorkerState::Idle | ProcWorkerState::Closed => {
-                    *guard = ProcWorkerState::Closed;
+                    guard.state = ProcWorkerState::Closed;
                     self.cv.notify_all();
                     None
                 }
@@ -69,7 +75,7 @@ impl ProcWorkerSlot {
                     None
                 }
                 ProcWorkerState::Running(_) => {
-                    let prev = core::mem::replace(&mut *guard, ProcWorkerState::Closed);
+                    let prev = core::mem::replace(&mut guard.state, ProcWorkerState::Closed);
                     self.cv.notify_all();
                     Some(prev)
                 }
@@ -79,24 +85,18 @@ impl ProcWorkerSlot {
     }
 
     pub(crate) fn join(&self) {
-        {
+        let jh = {
             let mut guard = self
-                .state
+                .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while matches!(*guard, ProcWorkerState::Starting { .. }) {
+            while matches!(guard.state, ProcWorkerState::Starting { .. }) {
                 guard = self
                     .cv
                     .wait(guard)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
-        }
-        let jh = {
-            let mut guard = self
-                .join_handle
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.take()
+            guard.join_handle.take()
         };
         if let Some(handle) = jh {
             drop(handle.join());
@@ -116,11 +116,11 @@ impl Drop for ProcExitGuard {
             let mut guard = self
                 .shared
                 .proc_worker
-                .state
+                .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if matches!(*guard, ProcWorkerState::Running(_)) {
-                let prev = core::mem::replace(&mut *guard, ProcWorkerState::Idle);
+            if matches!(guard.state, ProcWorkerState::Running(_)) {
+                let prev = core::mem::replace(&mut guard.state, ProcWorkerState::Idle);
                 self.shared.proc_worker.cv.notify_all();
                 Some(prev)
             } else {
@@ -131,7 +131,7 @@ impl Drop for ProcExitGuard {
     }
 }
 
-fn handle_proc_request(req: ProcRequest) {
+fn handle_proc_request(req: ProcRequest, shared: &ExecShared) {
     let ProcRequest {
         name,
         spec,
@@ -142,7 +142,9 @@ fn handle_proc_request(req: ProcRequest) {
     } = req;
     if explicit_abort.load(Ordering::Acquire) {
         drop(permit);
-        drop(tx);
+        drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            move || drop(tx),
+        )));
         return;
     }
 
@@ -170,21 +172,24 @@ fn handle_proc_request(req: ProcRequest) {
 
     let msg = match outcome {
         Ok(()) => BlockingOutcome::Completed,
-        Err(_) => BlockingOutcome::Panicked,
+        Err(_) => {
+            shared.tasks_panicked.fetch_add(1, Ordering::Relaxed);
+            BlockingOutcome::Panicked
+        }
     };
-    if let Err(unreceived) = tx.send(msg)
-        && let Some(_log_guard) = RuntimeLogGuard::try_enter()
-    {
-        drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-            || {
+    drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        move || {
+            if let Err(unreceived) = tx.send(msg)
+                && let Some(_log_guard) = RuntimeLogGuard::try_enter()
+            {
                 tracing::trace!(
                     job = name,
                     outcome = ?unreceived,
                     "spawn_process receiver detached"
                 );
-            },
-        )));
-    }
+            }
+        },
+    )));
 }
 
 fn get_or_start_proc_sender(
@@ -193,10 +198,10 @@ fn get_or_start_proc_sender(
     loop {
         let mut guard = shared
             .proc_worker
-            .state
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &*guard {
+        match &guard.state {
             ProcWorkerState::Running(tx) => return Ok(Some(tx.clone())),
             ProcWorkerState::Closed => return Ok(None),
             ProcWorkerState::Starting { .. } => {
@@ -209,7 +214,7 @@ fn get_or_start_proc_sender(
                 );
             }
             ProcWorkerState::Idle => {
-                *guard = ProcWorkerState::Starting {
+                guard.state = ProcWorkerState::Starting {
                     close_requested: false,
                 };
                 break;
@@ -224,10 +229,10 @@ fn get_or_start_proc_sender(
     let Some(reg_id) = shared.register_dedicated(info) else {
         let mut guard = shared
             .proc_worker
-            .state
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = ProcWorkerState::Closed;
+        guard.state = ProcWorkerState::Closed;
         shared.proc_worker.cv.notify_all();
         return Ok(None);
     };
@@ -239,12 +244,12 @@ fn get_or_start_proc_sender(
         .spawn(move || {
             mark_proc_thread();
             let _pool_guard = PoolThreadGuard::enter();
-            let _exit_guard = ProcExitGuard {
+            let exit_guard = ProcExitGuard {
                 id: reg_id,
                 shared: shared_for_thread,
             };
             while let Ok(req) = rx.recv() {
-                handle_proc_request(req);
+                handle_proc_request(req, &exit_guard.shared);
             }
         });
 
@@ -252,31 +257,24 @@ fn get_or_start_proc_sender(
         Ok(jh) => {
             let mut guard = shared
                 .proc_worker
-                .state
+                .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let close_requested = matches!(
-                *guard,
+                guard.state,
                 ProcWorkerState::Starting {
                     close_requested: true
                 } | ProcWorkerState::Closed
             );
-            {
-                let mut jh_slot = shared
-                    .proc_worker
-                    .join_handle
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                *jh_slot = Some(jh);
-            }
+            guard.join_handle = Some(jh);
             if close_requested {
-                *guard = ProcWorkerState::Closed;
+                guard.state = ProcWorkerState::Closed;
                 shared.proc_worker.cv.notify_all();
                 drop(guard);
                 drop(tx);
                 Ok(None)
             } else {
-                *guard = ProcWorkerState::Running(tx.clone());
+                guard.state = ProcWorkerState::Running(tx.clone());
                 shared.proc_worker.cv.notify_all();
                 Ok(Some(tx))
             }
@@ -285,18 +283,18 @@ fn get_or_start_proc_sender(
             shared.unregister_dedicated(reg_id);
             let mut guard = shared
                 .proc_worker
-                .state
+                .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if matches!(
-                *guard,
+                guard.state,
                 ProcWorkerState::Starting {
                     close_requested: true
                 } | ProcWorkerState::Closed
             ) {
-                *guard = ProcWorkerState::Closed;
+                guard.state = ProcWorkerState::Closed;
             } else {
-                *guard = ProcWorkerState::Idle;
+                guard.state = ProcWorkerState::Idle;
             }
             shared.proc_worker.cv.notify_all();
             Err(err)
@@ -446,6 +444,7 @@ mod tests {
 
         let (out2, _res2) = send_one("proc-test-2");
         assert_eq!(out2, BlockingOutcome::Panicked);
+        assert_eq!(shared.tasks_panicked.load(Ordering::Relaxed), 1);
 
         let (out3, res3) = send_one("proc-test-3");
         assert_eq!(out3, BlockingOutcome::Completed);

@@ -58,10 +58,14 @@ fn sanitize_inner(cmd: &mut Command) -> Vec<&'static str> {
         .filter(|name| !explicit.contains(OsStr::new(name)))
         .collect();
 
+    let mut stripped = Vec::new();
     for &name in &to_remove {
         cmd.env_remove(name);
+        if std::env::var_os(name).is_some() {
+            stripped.push(name);
+        }
     }
-    to_remove
+    stripped
 }
 
 #[cfg(test)]
@@ -79,5 +83,25 @@ mod tests {
         assert!(envs.contains(&(OsStr::new("VK_LOADER_DRIVERS_SELECT"), None)));
         assert!(envs.contains(&(OsStr::new(LAUNCH_MARKER), None)));
         assert!(envs.contains(&(OsStr::new(REEXEC_MARKER), None)));
+    }
+
+    #[test]
+    fn sanitize_and_list_reports_only_vars_present_in_parent_env() {
+        let mut cmd = Command::new("/usr/bin/true");
+        let reported = sanitize_and_list(&mut cmd);
+
+        for &name in GPU_ENV_VARS.iter().chain(&[LAUNCH_MARKER, REEXEC_MARKER]) {
+            let in_parent = std::env::var_os(name).is_some();
+            assert_eq!(
+                reported.contains(&name),
+                in_parent,
+                "sanitize_and_list mismatch for {name}: in_parent={in_parent}, reported={reported:?}"
+            );
+            assert!(
+                cmd.get_envs()
+                    .any(|(k, v)| k == OsStr::new(name) && v.is_none()),
+                "cmd.env_remove must still be called for {name}"
+            );
+        }
     }
 }

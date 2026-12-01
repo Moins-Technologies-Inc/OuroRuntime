@@ -1,7 +1,8 @@
 //! Process-level tests for `exit_for_restart`, `exit_config_error`, and `relaunch` (CORE-010 acceptance 16).
 
 use std::fs;
-use std::process::Command;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
@@ -160,6 +161,52 @@ fn restart_child_entry() {
             rt_cfg.set_exit_flush_ms(0);
             let _ = rt.apply(&LogConfig::default(), &rt_cfg).expect("apply");
             exit_for_restart("zero flush reason");
+        }
+        "exit_flush_zero_tui" => {
+            let rt = init(AppInfo {
+                name: "restart-zero-tui",
+                version: "0.1.0",
+                kind: AppKind::Tui,
+            })
+            .expect("init");
+            let mut rt_cfg = RuntimeConfig::default();
+            rt_cfg.set_exit_flush_ms(0);
+            let _ = rt.apply(&LogConfig::default(), &rt_cfg).expect("apply");
+            exit_for_restart("tui zero flush");
+        }
+        "exit_flush_zero_full_pipe" => {
+            let rt = init(AppInfo {
+                name: "restart-zero-pipe",
+                version: "0.1.0",
+                kind: AppKind::Cli,
+            })
+            .expect("init");
+            let mut rt_cfg = RuntimeConfig::default();
+            rt_cfg.set_exit_flush_ms(0);
+            let _ = rt.apply(&LogConfig::default(), &rt_cfg).expect("apply");
+            let mut out = std::io::stdout();
+            writeln!(out, "READY").expect("write ready");
+            out.flush().expect("flush ready");
+            exit_for_restart("full pipe zero flush");
+        }
+        "exit_flush_zero_hanging_layer" => {
+            use tracing_subscriber::layer::SubscriberExt;
+            let rt = init(AppInfo {
+                name: "restart-zero-hang",
+                version: "0.1.0",
+                kind: AppKind::Cli,
+            })
+            .expect("init");
+            let mut rt_cfg = RuntimeConfig::default();
+            rt_cfg.set_exit_flush_ms(0);
+            let _ = rt.apply(&LogConfig::default(), &rt_cfg).expect("apply");
+            let mut out = std::io::stdout();
+            writeln!(out, "READY").expect("write ready");
+            out.flush().expect("flush ready");
+            let sub = tracing_subscriber::registry().with(HangingLayer);
+            tracing::subscriber::with_default(sub, || {
+                exit_for_restart("hanging layer zero flush");
+            });
         }
         #[cfg(target_os = "linux")]
         "relaunch_named_deleted" => {
@@ -339,4 +386,138 @@ fn relaunch_live_binary_ending_in_deleted_suffix_still_relaunches() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("NAMED_DELETED_RELAUNCH_OK"));
+}
+
+#[test]
+fn exit_flush_ms_zero_tui_writes_zero_bytes_to_stderr() {
+    let out = run_mode("exit_flush_zero_tui", &[]);
+    assert_eq!(out.status.code(), Some(75));
+    assert!(
+        out.stderr.is_empty(),
+        "AppKind::Tui with exit_flush_ms=0 must write 0 bytes to stderr, got {} bytes:\n{}",
+        out.stderr.len(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn exit_flush_ms_zero_with_full_stderr_pipe_exits_within_50ms() {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+
+    let (read_fd, write_fd) = rustix::pipe::pipe().expect("pipe");
+    let orig_flags = fcntl_getfl(&write_fd).expect("getfl");
+    fcntl_setfl(&write_fd, orig_flags | OFlags::NONBLOCK).expect("set nonblock");
+    let buf = [b'x'; 4096];
+    loop {
+        match rustix::io::write(&write_fd, &buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(rustix::io::Errno::AGAIN) => break,
+            Err(err) => panic!("unexpected pipe write error: {err}"),
+        }
+    }
+    fcntl_setfl(&write_fd, orig_flags).expect("restore blocking");
+
+    let exe = std::env::current_exe().expect("exe");
+    let mut child = Command::new(exe)
+        .arg("--exact")
+        .arg("restart_child_entry")
+        .arg("--nocapture")
+        .env("OURO_RESTART_TEST_MODE", "exit_flush_zero_full_pipe")
+        .env("OURO_LOG", "error")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(write_fd))
+        .spawn()
+        .expect("spawn child");
+
+    let stdout = child.stdout.take().expect("stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).expect("read ready");
+        assert!(n > 0, "child exited before printing READY");
+        if line.trim() == "READY" {
+            break;
+        }
+    }
+
+    let t0 = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            break st;
+        }
+        if t0.elapsed() > Duration::from_millis(500) {
+            drop(child.kill());
+            drop(child.wait());
+            drop(read_fd);
+            panic!("exit_flush_ms=0 with full stderr pipe hung > 500ms");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let elapsed = t0.elapsed();
+    drop(read_fd);
+
+    assert_eq!(status.code(), Some(75));
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "exit_flush_ms=0 with full stderr pipe took {elapsed:?} (limit < 50ms)"
+    );
+}
+
+#[test]
+fn exit_flush_ms_zero_with_hanging_layer_exits_within_50ms() {
+    let exe = std::env::current_exe().expect("exe");
+    let mut child = Command::new(exe)
+        .arg("--exact")
+        .arg("restart_child_entry")
+        .arg("--nocapture")
+        .env("OURO_RESTART_TEST_MODE", "exit_flush_zero_hanging_layer")
+        .env("OURO_LOG", "error")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn child");
+
+    let stdout = child.stdout.take().expect("stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).expect("read ready");
+        assert!(n > 0, "child exited before printing READY");
+        if line.trim() == "READY" {
+            break;
+        }
+    }
+
+    let t0 = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            break st;
+        }
+        if t0.elapsed() > Duration::from_millis(500) {
+            drop(child.kill());
+            drop(child.wait());
+            panic!("exit_flush_ms=0 with HangingLayer hung > 500ms");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let elapsed = t0.elapsed();
+    let mut stderr = Vec::new();
+    if let Some(mut err_pipe) = child.stderr.take() {
+        let _n = std::io::Read::read_to_end(&mut err_pipe, &mut stderr).expect("read stderr");
+    }
+
+    assert_eq!(status.code(), Some(75));
+    assert!(
+        stderr.is_empty(),
+        "exit_flush_ms=0 with HangingLayer bypassed tracing and wrote to stderr:\n{}",
+        String::from_utf8_lossy(&stderr)
+    );
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "exit_flush_ms=0 with HangingLayer took {elapsed:?} (limit < 50ms)"
+    );
 }

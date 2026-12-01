@@ -121,6 +121,11 @@ fn gpu_faults_child() {
                 matches!(err, FaultError::Permission { mode, .. } if (mode & 0o022) != 0),
                 "expected Permission for 0777 ouro/ status, got {err:?}"
             );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("GPU-fault counter path ") && msg.contains(" has unsafe mode "),
+                "unexpected FaultError::Permission display: {msg}"
+            );
             let err2 = gpu_faults::record("lost").expect_err("0777 ouro/ record must fail");
             assert!(
                 matches!(err2, FaultError::Permission { mode, .. } if (mode & 0o022) != 0),

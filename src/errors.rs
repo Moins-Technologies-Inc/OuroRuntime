@@ -498,10 +498,10 @@ pub enum FaultError {
         /// Creation-site trace.
         trace: Trace,
     },
-    /// Fault counter file does not have mode `0600`.
-    #[error("GPU-fault counter file {} has mode {mode:#o} (expected 0600)", path.display())]
+    /// Fault counter path has unsafe permissions.
+    #[error("GPU-fault counter path {} has unsafe mode {mode:#o}", path.display())]
     Permission {
-        /// Path to the offending file.
+        /// Path to the offending file or directory.
         path: std::path::PathBuf,
         /// Observed permission bits.
         mode: u32,

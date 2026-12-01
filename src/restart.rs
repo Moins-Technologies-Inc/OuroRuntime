@@ -6,11 +6,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::RuntimeConfig;
-use crate::runtime;
+use crate::runtime::{self, AppKind};
 use crate::tls::RuntimeLogGuard;
 
 /// Default `exit_flush_ms` when called before [`crate::init`].
 const DEFAULT_EXIT_FLUSH_MS: u32 = 500;
+
+/// Bounded wait when `runtime.exit_flush_ms == 0`.
+const ZERO_FLUSH_WAIT: Duration = Duration::from_millis(10);
 
 /// Exit code for recoverable restartable failures (`EX_TEMPFAIL`, `sysexits.h`).
 const EXIT_CODE_RESTART: i32 = 75;
@@ -24,15 +27,15 @@ fn bounded_log_and_flush(reason: &'static str, code: i32, msg: &'static str) -> 
     // Ensure we have a sane default even if RuntimeConfig defaults ever change.
     let _ = RuntimeConfig::default;
 
-    let budget = Duration::from_millis(u64::from(flush_ms));
-    if budget.is_zero() {
-        drop(writeln!(
-            std::io::stderr(),
-            "ouro-runtime: {msg}: reason={reason} code={code}"
-        ));
-        drop(std::io::stderr().flush());
-        std::process::exit(code);
-    }
+    let wait_budget = if flush_ms == 0 {
+        ZERO_FLUSH_WAIT
+    } else {
+        Duration::from_millis(u64::from(flush_ms))
+    };
+
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let has_subscriber =
+        tracing::dispatcher::has_been_set() || !dispatch.is::<tracing::subscriber::NoSubscriber>();
 
     let pair = Arc::new((Mutex::new(false), Condvar::new()));
     let pair_worker = Arc::clone(&pair);
@@ -40,10 +43,12 @@ fn bounded_log_and_flush(reason: &'static str, code: i32, msg: &'static str) -> 
     let spawned = thread::Builder::new()
         .name("ouro-exit-flush".to_owned())
         .spawn(move || {
-            if tracing::dispatcher::has_been_set() {
-                if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
-                    tracing::error!(reason, code, flush_ms, "{msg}");
-                }
+            if has_subscriber {
+                tracing::dispatcher::with_default(&dispatch, || {
+                    if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
+                        tracing::error!(reason, code, flush_ms, "{msg}");
+                    }
+                });
             } else {
                 drop(writeln!(
                     std::io::stderr(),
@@ -60,7 +65,7 @@ fn bounded_log_and_flush(reason: &'static str, code: i32, msg: &'static str) -> 
         });
 
     if spawned.is_ok() {
-        let deadline = Instant::now().checked_add(budget);
+        let deadline = Instant::now().checked_add(wait_budget);
         let (lock, cv) = &*pair;
         let mut done = lock
             .lock()
@@ -81,8 +86,8 @@ fn bounded_log_and_flush(reason: &'static str, code: i32, msg: &'static str) -> 
                 break;
             }
         }
-    } else {
-        // Thread spawn failed under extreme OS pressure: fall back to direct stderr line.
+    } else if runtime::current_app_kind() != Some(AppKind::Tui) {
+        // Thread spawn failed under extreme OS pressure: fall back to direct stderr line unless TUI.
         drop(writeln!(
             std::io::stderr(),
             "ouro-runtime: {msg}: reason={reason} code={code}"
