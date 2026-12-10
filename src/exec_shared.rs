@@ -13,6 +13,10 @@ use crate::blocking_pool::BlockingQueue;
 use crate::config::RuntimeConfig;
 use crate::cpu_queue::CpuQueue;
 use crate::exec::{ThreadBudget, ThreadInfo};
+use crate::multicore::{
+    CpuCeilingController, available_parallelism_or_one, resolve_cpu_ceiling_max,
+    resolve_effective_cpu_ceiling,
+};
 use crate::runtime::ShutdownReport;
 use crate::tls::{self, RuntimeLogGuard};
 
@@ -29,7 +33,8 @@ pub(crate) struct ExecShared {
     pub(crate) drain_done: Arc<(Mutex<bool>, Condvar)>,
     pub(crate) shutdown_tx: watch::Sender<bool>,
     pub(crate) bol_drained_tx: watch::Sender<bool>,
-    pub(crate) ouro_async_info: ThreadInfo,
+    pub(crate) async_thread_infos: Vec<ThreadInfo>,
+    pub(crate) async_workers: NonZeroUsize,
     pub(crate) blocking_queue: Arc<BlockingQueue>,
     pub(crate) cpu_queue: Arc<CpuQueue>,
     pub(crate) parallel_min_items: AtomicU32,
@@ -45,6 +50,7 @@ pub(crate) struct ExecShared {
     pub(crate) tasks_live: AtomicUsize,
     pub(crate) tasks_panicked: AtomicUsize,
     pub(crate) pool_threads: Arc<AtomicUsize>,
+    pub(crate) cpu_controller: CpuCeilingController,
     pub(crate) cpu_semaphore: Arc<Semaphore>,
     pub(crate) cpu_permits_used: AtomicUsize,
     pub(crate) fd_watches: AtomicUsize,
@@ -55,23 +61,44 @@ pub(crate) struct ExecShared {
 }
 
 impl ExecShared {
-    pub(crate) fn new(cfg: &RuntimeConfig) -> (Self, watch::Receiver<bool>, watch::Receiver<bool>) {
+    pub(crate) fn new(
+        cfg: &RuntimeConfig,
+        async_workers: usize,
+    ) -> (Self, watch::Receiver<bool>, watch::Receiver<bool>) {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (bol_drained_tx, bol_drained_rx) = watch::channel(false);
         let pool_threads = Arc::new(AtomicUsize::new(0));
+        let avail = available_parallelism_or_one();
+        let configured_cpu_max = resolve_cpu_ceiling_max(cfg, avail);
+        let initial_cpu_ceiling = resolve_effective_cpu_ceiling(cfg, avail);
+        let initial_parallel = cfg!(feature = "multicore") && *cfg.multicore();
+        let (cpu_controller, cpu_semaphore) =
+            CpuCeilingController::new(configured_cpu_max, initial_cpu_ceiling);
+        let async_workers_nz = NonZeroUsize::new(async_workers).unwrap_or(NonZeroUsize::MIN);
+        let async_thread_infos = if async_workers > 1 {
+            (0..async_workers)
+                .map(|i| ThreadInfo {
+                    name: format!("ouro-rt-{i}"),
+                    role: "async",
+                })
+                .collect()
+        } else {
+            vec![ThreadInfo {
+                name: "ouro-async".to_owned(),
+                role: "async",
+            }]
+        };
         let shared = Self {
             bol_admission: Arc::new(Semaphore::new(SEMAPHORE_CAP)),
             admission: Arc::new(Semaphore::new(SEMAPHORE_CAP)),
             drain_done: Arc::new((Mutex::new(false), Condvar::new())),
             shutdown_tx,
             bol_drained_tx,
-            ouro_async_info: ThreadInfo {
-                name: "ouro-async".to_owned(),
-                role: "async",
-            },
+            async_thread_infos,
+            async_workers: async_workers_nz,
             blocking_queue: Arc::new(BlockingQueue::new(
                 usize::from(*cfg.blocking_max()),
-                usize::from(*cfg.blocking_max()).saturating_add(1),
+                usize::from(*cfg.blocking_max()).saturating_add(configured_cpu_max),
                 Arc::clone(&pool_threads),
             )),
             cpu_queue: Arc::new(CpuQueue::new()),
@@ -83,12 +110,13 @@ impl ExecShared {
             gpu_fault_window_s: AtomicU32::new(*cfg.gpu_fault_window_s()),
             idle_poll_floor_ms: AtomicU32::new(*cfg.idle_poll_floor_ms()),
             slow_poll_warn_ms: AtomicU64::new(u64::from(*cfg.slow_poll_warn_ms())),
-            cpu_ceiling: AtomicUsize::new(1),
-            parallel: AtomicBool::new(false),
+            cpu_ceiling: AtomicUsize::new(initial_cpu_ceiling),
+            parallel: AtomicBool::new(initial_parallel),
             tasks_live: AtomicUsize::new(0),
             tasks_panicked: AtomicUsize::new(0),
             pool_threads,
-            cpu_semaphore: Arc::new(Semaphore::new(1)),
+            cpu_controller,
+            cpu_semaphore,
             cpu_permits_used: AtomicUsize::new(0),
             fd_watches: AtomicUsize::new(0),
             dedicated_next_id: AtomicU64::new(1),
@@ -176,6 +204,18 @@ impl ExecShared {
             .store(*cfg.idle_poll_floor_ms(), Ordering::Release);
         self.slow_poll_warn_ms
             .store(u64::from(*cfg.slow_poll_warn_ms()), Ordering::Release);
+        let parallel = cfg!(feature = "multicore") && *cfg.multicore();
+        let target_ceiling = if parallel {
+            self.cpu_controller.configured_max()
+        } else {
+            1
+        };
+        self.cpu_controller.apply_target(
+            target_ceiling,
+            parallel,
+            &self.cpu_ceiling,
+            &self.parallel,
+        );
     }
 
     pub(crate) fn budget(&self) -> ThreadBudget {
@@ -183,15 +223,21 @@ impl ExecShared {
         ThreadBudget {
             parallel: self.parallel.load(Ordering::Acquire),
             cpu_ceiling: NonZeroUsize::new(ceiling).unwrap_or(NonZeroUsize::MIN),
-            async_workers: NonZeroUsize::MIN,
+            async_workers: self.async_workers,
         }
     }
+}
+
+pub(crate) enum DriverHandle {
+    CurrentThread(StdJoinHandle<ShutdownReport>),
+    #[cfg(feature = "multicore")]
+    MultiThread(crate::multicore::MultiThreadDriver),
 }
 
 pub(crate) struct ExecInner {
     pub(crate) handle: tokio::runtime::Handle,
     pub(crate) shared: Arc<ExecShared>,
-    driver_join: Mutex<Option<StdJoinHandle<ShutdownReport>>>,
+    driver_join: Mutex<Option<DriverHandle>>,
 }
 
 impl ExecInner {
@@ -203,11 +249,24 @@ impl ExecInner {
         Self {
             handle,
             shared,
-            driver_join: Mutex::new(Some(driver_jh)),
+            driver_join: Mutex::new(Some(DriverHandle::CurrentThread(driver_jh))),
         }
     }
 
-    pub(crate) fn take_driver(&self) -> Option<StdJoinHandle<ShutdownReport>> {
+    #[cfg(feature = "multicore")]
+    pub(crate) fn new_multi_thread(
+        handle: tokio::runtime::Handle,
+        shared: Arc<ExecShared>,
+        driver: crate::multicore::MultiThreadDriver,
+    ) -> Self {
+        Self {
+            handle,
+            shared,
+            driver_join: Mutex::new(Some(DriverHandle::MultiThread(driver))),
+        }
+    }
+
+    pub(crate) fn take_driver(&self) -> Option<DriverHandle> {
         let mut guard = self
             .driver_join
             .lock()

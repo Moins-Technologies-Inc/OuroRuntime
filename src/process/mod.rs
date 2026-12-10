@@ -404,7 +404,7 @@ mod tests {
         });
         drop(tracing::subscriber::set_global_default(sub));
 
-        let (shared, _s_rx, _b_rx) = ExecShared::new(&RuntimeConfig::default());
+        let (shared, _s_rx, _b_rx) = ExecShared::new(&RuntimeConfig::default(), 1);
         let shared = Arc::new(shared);
         let proc_tx = get_or_start_proc_sender(&shared)
             .expect("start proc")

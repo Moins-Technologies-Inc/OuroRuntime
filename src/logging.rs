@@ -246,6 +246,13 @@ pub(crate) fn build_targets(
     for (target, level) in &log_cfg.filters().0 {
         targets = targets.with_target(target.clone(), level.as_tracing());
     }
+    #[cfg(feature = "timing")]
+    if *log_cfg.timing()
+        && !log_cfg.filters().0.contains_key(crate::timing::PERF_TARGET)
+        && log_cfg.level().as_tracing() < LevelFilter::DEBUG
+    {
+        targets = targets.with_target(crate::timing::PERF_TARGET, LevelFilter::DEBUG);
+    }
     targets
 }
 

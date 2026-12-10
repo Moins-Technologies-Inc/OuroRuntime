@@ -51,7 +51,7 @@ pub(crate) fn split_chunks<T>(mut items: Vec<T>, chunks: usize) -> Vec<Vec<T>> {
 }
 
 struct CpuPermitGuard {
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
     shared: Arc<ExecShared>,
 }
 
@@ -59,7 +59,7 @@ impl CpuPermitGuard {
     fn new(permit: tokio::sync::OwnedSemaphorePermit, shared: Arc<ExecShared>) -> Self {
         shared.cpu_permits_used.fetch_add(1, Ordering::AcqRel);
         Self {
-            _permit: permit,
+            permit: Some(permit),
             shared,
         }
     }
@@ -67,6 +67,9 @@ impl CpuPermitGuard {
 
 impl Drop for CpuPermitGuard {
     fn drop(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            self.shared.cpu_controller.release_permit(permit);
+        }
         self.shared.cpu_permits_used.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -142,14 +145,14 @@ impl Exec {
                 return;
             };
             if shared_driver.cpu_queue.cpu_queued.load(Ordering::SeqCst) == 0 {
-                drop(cpu_permit);
+                shared_driver.cpu_controller.release_permit(cpu_permit);
                 return;
             }
             let cpu_guard = CpuPermitGuard::new(cpu_permit, Arc::clone(&shared_driver));
             let shared_worker = Arc::clone(&shared_driver);
             drop(handle_driver.spawn_blocking(move || {
                 let _cpu_guard = cpu_guard;
-                shared_worker.cpu_queue.run_worker_drain();
+                let _ran = shared_worker.cpu_queue.try_run_one();
             }));
         }));
 

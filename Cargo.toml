@@ -17,6 +17,10 @@ default = []
 error-trace = []
 # Optional rotating file log sink via tracing-appender (CORE-010 Slice 4).
 file-sink = ["dep:tracing-appender"]
+# Optional multi-thread async scheduler and parallel CPU ceiling (CORE-010 Slice 5).
+multicore = ["tokio/rt-multi-thread"]
+# Optional TimingLayer for `ouro_perf` spans (CORE-010 Slice 5).
+timing = []
 
 [dependencies]
 futures-core = { version = "0.3.34", default-features = false }
@@ -31,6 +35,7 @@ tracing-error = { version = "0.2.1", default-features = false }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "fmt", "registry", "ansi", "smallvec", "tracing-log"] }
 
 [dev-dependencies]
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 proptest = { version = "1.11", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -68,3 +73,8 @@ harness = false
 [[test]]
 name = "main_init_subprocess"
 harness = false
+
+[[bench]]
+name = "runtime_hot_paths"
+harness = false
+test = false

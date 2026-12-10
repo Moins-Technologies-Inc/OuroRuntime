@@ -1,7 +1,9 @@
 //! Process initialisation (`init`), hot reload (`Runtime::apply`/`set_debug_filter`), and shutdown.
 
 use core::panic::Location;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+#[cfg(not(feature = "multicore"))]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use tracing_subscriber::filter::Targets;
@@ -18,6 +20,7 @@ use crate::logging::{
     SinkProbe, TestCaptureLayer, build_fmt_layer, build_targets, max_log_level, parse_filter_str,
     resolve_sinks, validate_log_filters, wants_journald_probe,
 };
+use crate::multicore::{available_parallelism_or_one, resolve_effective_cpu_ceiling};
 use crate::tls::RuntimeLogGuard;
 
 /// Kind of Ouro application, determining default sinks and env/debug-filter rules.
@@ -182,10 +185,13 @@ type FmtReloadFn = Box<dyn Fn(&LogConfig, bool) -> Result<(), reload::Error> + S
 pub struct Runtime {
     app: AppInfo,
     stderr_enabled: bool,
+    #[cfg(not(feature = "multicore"))]
     multicore_warned: AtomicBool,
     inner: Mutex<RuntimeInner>,
     filter_reload: FilterReloadFn,
     fmt_reload: FmtReloadFn,
+    #[cfg(feature = "timing")]
+    timing_layer: crate::timing::TimingLayer,
     _test_capture: Option<TestCaptureLayer>,
 }
 
@@ -340,11 +346,16 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
     } else {
         None
     };
+    #[cfg(feature = "timing")]
+    let timing_layer = crate::timing::TimingLayer::new(*log_cfg.timing());
+    #[cfg(not(feature = "timing"))]
+    let timing_layer = tracing_subscriber::layer::Identity::new();
     let (fmt_layer, fmt_handle) = reload::Layer::new(build_fmt_layer(&log_cfg, sinks.stderr));
     let subscriber = base
         .with(fmt_layer)
         .with(journald_layer)
         .with(file_layer)
+        .with(timing_layer.clone())
         .with(test_capture.clone());
 
     if let Err(err) = subscriber.try_init() {
@@ -448,6 +459,7 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
         );
     }
 
+    let initial_ceiling = resolve_effective_cpu_ceiling(&rt_cfg, available_parallelism_or_one());
     if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
         tracing::info!(
             app = app.name,
@@ -456,7 +468,7 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
             sinks = ?sinks.active_names,
             level = log_cfg.level().as_str(),
             multicore = *rt_cfg.multicore(),
-            cpu_ceiling = 1usize,
+            cpu_ceiling = initial_ceiling,
             env_overrides = ?env_overrides,
             "runtime initialised"
         );
@@ -465,6 +477,7 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
     Ok(Runtime {
         app,
         stderr_enabled: sinks.stderr,
+        #[cfg(not(feature = "multicore"))]
         multicore_warned: AtomicBool::new(false),
         inner: Mutex::new(RuntimeInner {
             log_cfg,
@@ -479,6 +492,8 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
         }),
         filter_reload,
         fmt_reload,
+        #[cfg(feature = "timing")]
+        timing_layer,
         _test_capture: test_capture,
     })
 }
@@ -523,6 +538,10 @@ impl Runtime {
             }
             if st.log_cfg.timing() != log.timing() {
                 changed.push("log.timing");
+                #[cfg(feature = "timing")]
+                {
+                    st.filter_epoch = st.filter_epoch.saturating_add(1);
+                }
             }
             if st.log_cfg.sinks() != log.sinks() {
                 restart_required.push("log.sinks");
@@ -591,8 +610,11 @@ impl Runtime {
         // Converge outside Runtime::inner lock (D2B-F4).
         self.converge_filters()?;
         self.converge_fmt()?;
+        #[cfg(feature = "timing")]
+        self.timing_layer.set_enabled(*log.timing());
         update_process_runtime_config(&effective_rt);
 
+        #[cfg(not(feature = "multicore"))]
         if (*effective_rt.multicore() || *effective_rt.async_workers() > 1)
             && self
                 .multicore_warned
@@ -606,13 +628,15 @@ impl Runtime {
             );
         }
 
+        let eff_ceiling =
+            resolve_effective_cpu_ceiling(&effective_rt, available_parallelism_or_one());
         if !changed.is_empty()
             && let Some(_log_guard) = RuntimeLogGuard::try_enter()
         {
             tracing::info!(
                 changed = ?changed,
                 log_max_level = %log::max_level(),
-                cpu_ceiling = 1usize,
+                cpu_ceiling = eff_ceiling,
                 "config applied with changes"
             );
         }
@@ -724,6 +748,19 @@ impl Runtime {
         }
     }
 
+    /// Snapshot recorded `ouro_perf` span timings (for `ouro debug timing`).
+    #[cfg(feature = "timing")]
+    #[must_use]
+    pub fn timing_snapshot(&self) -> Vec<crate::timing::SpanTiming> {
+        self.timing_layer.snapshot()
+    }
+
+    /// Clear accumulated `ouro_perf` span timing counters.
+    #[cfg(feature = "timing")]
+    pub fn reset_timing(&self) {
+        self.timing_layer.reset();
+    }
+
     /// Shut down the process executor cleanly within `runtime.shutdown_timeout_ms`.
     ///
     /// If called from a runtime thread (`ouro-async`, active `block_on_local`, or blocking pool),
@@ -732,6 +769,8 @@ impl Runtime {
     #[track_caller]
     pub fn shutdown(self) -> ShutdownReport {
         let report = exec_state::shutdown_process(Location::caller());
+        #[cfg(feature = "timing")]
+        self.timing_layer.emit_summary();
         #[cfg(feature = "file-sink")]
         crate::file_sink::flush_process_file_sink();
         report

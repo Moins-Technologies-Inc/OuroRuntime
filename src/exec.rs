@@ -249,7 +249,7 @@ impl Exec {
     /// Registered long-lived runtime threads.
     #[must_use]
     pub fn threads(&self) -> Vec<ThreadInfo> {
-        let mut out = vec![self.inner.shared.ouro_async_info.clone()];
+        let mut out = self.inner.shared.async_thread_infos.clone();
         out.extend(self.inner.shared.dedicated_snapshot());
         out
     }
@@ -331,7 +331,7 @@ impl Exec {
             .enable_all()
             .build()
             .expect("isolated test tokio runtime");
-        let (shared, _s_rx, _b_rx) = ExecShared::new(&crate::config::RuntimeConfig::default());
+        let (shared, _s_rx, _b_rx) = ExecShared::new(&crate::config::RuntimeConfig::default(), 1);
         let handle = rt.handle().clone();
         let jh = std::thread::spawn(|| crate::runtime::ShutdownReport {
             timed_out: false,
