@@ -30,6 +30,7 @@ mod job;
 #[cfg(target_os = "linux")]
 mod log_linux;
 mod logging;
+mod multicore;
 #[cfg(target_os = "linux")]
 mod pre_thread;
 #[cfg(target_os = "linux")]
@@ -42,6 +43,8 @@ mod restart;
 mod runtime;
 mod serial;
 mod timers;
+#[cfg(feature = "timing")]
+mod timing;
 mod tls;
 #[cfg(target_os = "linux")]
 mod watch_fd;
@@ -61,6 +64,8 @@ pub mod __private {
     };
     #[cfg(target_os = "linux")]
     pub use crate::log_linux::{JournaldSocketLayer, journald_layer_for_socket};
+    #[cfg(feature = "multicore")]
+    pub use crate::multicore::set_worker_park_delay_ms;
     #[cfg(target_os = "linux")]
     pub use crate::pre_thread::run_pre_thread_hooks;
 }
@@ -88,6 +93,8 @@ pub use restart::{exit_config_error, exit_for_restart};
 pub use runtime::{AppInfo, AppKind, Applied, Runtime, ShutdownReport, init};
 pub use serial::{Batch, SendError, Serial};
 pub use timers::{Deadline, Interval, Timer};
+#[cfg(feature = "timing")]
+pub use timing::{SpanTiming, TimingLayer};
 #[cfg(target_os = "linux")]
 pub use watch_fd::{FdWatch, FdWatchStream, Interest, Ready};
 

@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use crate::config::RuntimeConfig;
 use crate::error::Trace;
 use crate::errors::ExecError;
-use crate::exec_shared::{ExecInner, ExecShared, SEMAPHORE_CAP};
+use crate::exec_shared::{DriverHandle, ExecInner, ExecShared, SEMAPHORE_CAP};
+use crate::multicore::resolve_async_workers;
 use crate::runtime::ShutdownReport;
 use crate::tls::{self, AsyncWorkerGuard, RuntimeLogGuard};
 
@@ -198,7 +199,18 @@ pub(crate) fn get_or_build_exec(cfg: &RuntimeConfig) -> Result<Arc<ExecInner>, E
 
     let mut build_guard = BuildGuard::new();
     let t0 = Instant::now();
-    let built = build_driver(cfg)?;
+    let async_workers = resolve_async_workers(cfg);
+    #[cfg(feature = "multicore")]
+    let (built, flavor) = if async_workers > 1 {
+        (
+            crate::multicore::build_multi_thread_driver(cfg, async_workers)?,
+            "multi_thread",
+        )
+    } else {
+        (build_driver(cfg)?, "current_thread")
+    };
+    #[cfg(not(feature = "multicore"))]
+    let (built, flavor) = (build_driver(cfg)?, "current_thread");
 
     let cancelled = {
         let mut st = s
@@ -235,8 +247,8 @@ pub(crate) fn get_or_build_exec(cfg: &RuntimeConfig) -> Result<Arc<ExecInner>, E
 
     if let Some(_log_guard) = RuntimeLogGuard::try_enter() {
         tracing::info!(
-            flavor = "current_thread",
-            async_workers = 1usize,
+            flavor,
+            async_workers,
             blocking_max = *cfg.blocking_max(),
             keepalive_ms = *cfg.keepalive_ms(),
             elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX),
@@ -248,14 +260,14 @@ pub(crate) fn get_or_build_exec(cfg: &RuntimeConfig) -> Result<Arc<ExecInner>, E
 }
 
 fn build_driver(cfg: &RuntimeConfig) -> Result<Arc<ExecInner>, ExecError> {
-    let (shared, shutdown_rx, bol_drained_rx) = ExecShared::new(cfg);
+    let (shared, shutdown_rx, bol_drained_rx) = ExecShared::new(cfg, 1);
     let shared = Arc::new(shared);
     let shared_for_driver = Arc::clone(&shared);
 
     // Reserve `cpu_ceiling_max` extra Tokio blocking threads alongside `blocking_max` (`M1`)
     // while `BlockingQueue` caps its own worker concurrency at `blocking_max`.
     let blocking_max = usize::from(*cfg.blocking_max());
-    let cpu_ceiling_max = shared.cpu_ceiling.load(Ordering::Acquire).max(1);
+    let cpu_ceiling_max = shared.cpu_controller.configured_max();
     let tokio_blocking_max = blocking_max.saturating_add(cpu_ceiling_max);
     let keepalive = Duration::from_millis(u64::from(*cfg.keepalive_ms()));
     let (ready_tx, ready_rx) =
@@ -552,20 +564,27 @@ pub(crate) fn shutdown_process(caller: &'static Location<'static>) -> ShutdownRe
 
 fn finish_external_shutdown(inner: Arc<ExecInner>) -> ShutdownReport {
     let s = slot();
-    if let Some(driver_jh) = inner.take_driver() {
+    if let Some(driver) = inner.take_driver() {
         let mut publish_guard = PublishReportGuard::new(Arc::clone(&inner.shared));
-        let (report, driver_panicked) = match driver_jh.join() {
-            Ok(r) => (r, false),
-            Err(_) => {
-                let live = inner.shared.live_count().max(1);
-                (
-                    ShutdownReport {
-                        timed_out: true,
-                        live_jobs: live,
-                    },
-                    true,
-                )
-            }
+        let (report, driver_panicked) = match driver {
+            DriverHandle::CurrentThread(driver_jh) => match driver_jh.join() {
+                Ok(r) => (r, false),
+                Err(_) => {
+                    let live = inner.shared.live_count().max(1);
+                    (
+                        ShutdownReport {
+                            timed_out: true,
+                            live_jobs: live,
+                        },
+                        true,
+                    )
+                }
+            },
+            #[cfg(feature = "multicore")]
+            DriverHandle::MultiThread(mt_driver) => (
+                crate::multicore::shutdown_multi_thread_driver(mt_driver),
+                false,
+            ),
         };
 
         #[cfg(target_os = "linux")]

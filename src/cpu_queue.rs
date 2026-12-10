@@ -205,11 +205,6 @@ impl CpuQueue {
         })
     }
 
-    /// Drain queued CPU tasks while holding a `cpu_semaphore` permit.
-    pub(crate) fn run_worker_drain(&self) {
-        while self.try_run_one() {}
-    }
-
     /// Pop and execute one unstarted CPU task if available.
     pub(crate) fn try_run_one(&self) -> bool {
         loop {

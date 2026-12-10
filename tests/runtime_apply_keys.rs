@@ -102,9 +102,10 @@ fn apply_diffs_all_hot_and_restart_keys_and_warns_multicore_once() {
         .iter()
         .filter(|e| e.contains("multicore requested but unavailable"))
         .count();
+    let expected_warn = usize::from(!cfg!(feature = "multicore"));
     assert_eq!(
-        warn_count, 1,
-        "multicore warning must fire exactly once; events: {events:?}"
+        warn_count, expected_warn,
+        "multicore warning count mismatch; events: {events:?}"
     );
 
     let report = rt.shutdown();

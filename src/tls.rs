@@ -23,6 +23,9 @@ thread_local! {
     static STEAL_DEPTH: Cell<usize> = const { Cell::new(0) };
     /// True while executing an `Exec::cpu` job holding a `cpu_semaphore` permit.
     static IN_CPU_JOB: Cell<bool> = const { Cell::new(false) };
+    /// Per-worker once bit for F8/F26 first-park handshake on multi-thread scheduler workers.
+    #[cfg(feature = "multicore")]
+    static WORKER_PARK_COUNTED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Returns `true` only on an async worker thread or while polling an `Exec`-wrapped future (R10).
@@ -68,6 +71,26 @@ pub(crate) fn mark_proc_thread() {
 /// Called as the very first instruction of `Builder::on_thread_start` before any logging.
 pub(crate) fn mark_pool_thread() {
     ON_POOL_THREAD.with(|c| c.set(true));
+}
+
+/// Mark the current thread as a persistent multi-thread async scheduler worker (R10).
+#[cfg(feature = "multicore")]
+pub(crate) fn mark_async_worker() {
+    ASYNC_WORKER.with(|c| c.set(true));
+}
+
+/// Return `true` if this worker thread already participated in the F8/F26 first-park handshake.
+#[cfg(feature = "multicore")]
+#[must_use]
+pub(crate) fn worker_park_already_counted() -> bool {
+    WORKER_PARK_COUNTED.with(Cell::get)
+}
+
+/// Set the per-worker F26 handshake bit; returns `true` only on the first call for this thread.
+#[cfg(feature = "multicore")]
+#[must_use]
+pub(crate) fn mark_worker_park_counted() -> bool {
+    WORKER_PARK_COUNTED.with(|c| !c.replace(true))
 }
 
 /// RAII guard setting `ASYNC_WORKER = true` and restoring the previous value on drop.

@@ -663,7 +663,7 @@ mod tests {
 
     #[test]
     fn max_steal_depth_skips_pool_waiter_registration() {
-        let (shared, _s_rx, _b_rx) = ExecShared::new(&RuntimeConfig::default());
+        let (shared, _s_rx, _b_rx) = ExecShared::new(&RuntimeConfig::default(), 1);
         let shared = Arc::new(shared);
         let shared_obs = Arc::clone(&shared);
 
