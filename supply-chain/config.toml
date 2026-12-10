@@ -421,7 +421,7 @@ version = "1.0.6"
 criteria = "safe-to-run"
 
 [[exemptions.serde_json]]
-version = "1.0.154"
+version = "1.0.157"
 criteria = "safe-to-run"
 
 [[exemptions.shlex]]
