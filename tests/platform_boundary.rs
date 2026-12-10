@@ -22,6 +22,8 @@ const LINUX_ONLY_TOKENS: &[&str] = &[
     "ouro_config::fs",
     "AsyncFd",
     "tracing_journald",
+    "JOURNAL_STREAM",
+    "XDG_STATE_HOME",
 ];
 
 fn linux_gated_modules(lib_rs: &str) -> HashSet<String> {
@@ -89,6 +91,7 @@ fn linux_only_apis_stay_inside_linux_cfg_modules() {
         gated.contains("gpu_faults"),
         "gpu_faults must be linux-gated"
     );
+    assert!(gated.contains("log_linux"), "log_linux must be linux-gated");
 
     let mut files = Vec::new();
     collect_rs_files(&src_dir, &mut files);

@@ -21,9 +21,14 @@ mod errors;
 mod exec;
 mod exec_shared;
 mod exec_state;
+#[cfg(feature = "file-sink")]
+mod file_sink;
 #[cfg(target_os = "linux")]
 pub mod gpu_faults;
+mod init_env;
 mod job;
+#[cfg(target_os = "linux")]
+mod log_linux;
 mod logging;
 #[cfg(target_os = "linux")]
 mod pre_thread;
@@ -50,6 +55,12 @@ pub mod time {
 /// Internal runtime helpers used by macro expansions; not part of the semver contract.
 #[doc(hidden)]
 pub mod __private {
+    #[cfg(feature = "file-sink")]
+    pub use crate::file_sink::{
+        FileFlushHandle, build_file_sink_layer, register_process_file_flush,
+    };
+    #[cfg(target_os = "linux")]
+    pub use crate::log_linux::{JournaldSocketLayer, journald_layer_for_socket};
     #[cfg(target_os = "linux")]
     pub use crate::pre_thread::run_pre_thread_hooks;
 }
