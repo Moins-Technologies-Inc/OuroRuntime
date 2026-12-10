@@ -23,5 +23,5 @@ allow-wildcard-paths = true
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-git = [
-    "ssh://git@github.com/Moins-Technologies-Inc/OuroConfig.git",
+    "https://github.com/Moins-Technologies-Inc/OuroConfig.git",
 ]
