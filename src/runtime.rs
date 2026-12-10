@@ -13,11 +13,12 @@ use crate::config::{LogConfig, RuntimeConfig};
 use crate::error::Trace;
 use crate::errors::{ApplyError, InitError, ReloadError, SubscriberError};
 use crate::exec_state;
+use crate::init_env::{install_panic_hook, read_init_env};
 use crate::logging::{
-    TestCaptureLayer, build_fmt_layer, build_targets, max_log_level, parse_filter_str,
-    resolve_sinks, validate_log_filters,
+    SinkProbe, TestCaptureLayer, build_fmt_layer, build_targets, max_log_level, parse_filter_str,
+    resolve_sinks, validate_log_filters, wants_journald_probe,
 };
-use crate::tls::{PanicHookGuard, RuntimeLogGuard};
+use crate::tls::RuntimeLogGuard;
 
 /// Kind of Ouro application, determining default sinks and env/debug-filter rules.
 ///
@@ -218,84 +219,133 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
 
     let log_cfg = LogConfig::default();
     let mut rt_cfg = RuntimeConfig::default();
-    let mut env_overrides: Vec<&'static str> = Vec::new();
-    let mut env_filter: Option<Targets> = None;
-    let mut env_multicore: Option<bool> = None;
-    let mut env_sinks: Option<String> = None;
-    let mut test_log_env = false;
-    let mut bad_ouro_log: Option<(String, String)> = None;
-    let mut bad_ouro_multicore: Option<String> = None;
-    let mut ignored_sys_daemon_env: Vec<String> = Vec::new();
+    let crate::init_env::InitEnv {
+        env_overrides,
+        env_filter,
+        env_multicore,
+        env_sinks,
+        test_log_env,
+        bad_ouro_log,
+        bad_ouro_log_sinks,
+        bad_ouro_multicore,
+        ignored_sys_daemon_env,
+    } = read_init_env(app.kind, &mut rt_cfg);
 
-    if app.kind == AppKind::SystemDaemon {
-        for (k, _) in std::env::vars_os() {
-            if let Some(name) = k.to_str()
-                && name.starts_with("OURO_")
-            {
-                ignored_sys_daemon_env.push(name.to_owned());
-            }
-        }
-        ignored_sys_daemon_env.sort();
-    } else {
-        if let Ok(val) = std::env::var("OURO_LOG") {
-            match parse_filter_str(&val) {
-                Ok(parsed) => {
-                    env_filter = Some(parsed);
-                    env_overrides.push("OURO_LOG");
-                }
-                Err(err) => {
-                    bad_ouro_log = Some((val, err.to_string()));
-                }
-            }
-        }
-        if let Ok(val) = std::env::var("OURO_LOG_SINKS") {
-            env_sinks = Some(val);
-            env_overrides.push("OURO_LOG_SINKS");
-        }
-        if let Ok(val) = std::env::var("OURO_MULTICORE") {
-            if val == "1" {
-                rt_cfg.set_multicore(true);
-                env_multicore = Some(true);
-                env_overrides.push("OURO_MULTICORE");
-            } else if val == "0" {
-                rt_cfg.set_multicore(false);
-                env_multicore = Some(false);
-                env_overrides.push("OURO_MULTICORE");
-            } else {
-                bad_ouro_multicore = Some(val);
-            }
-        }
-        if std::env::var("OURO_TEST_LOG").is_ok_and(|v| v == "1") {
-            test_log_env = true;
-        }
-    }
+    #[cfg(target_os = "linux")]
+    let stderr_probe = crate::log_linux::probe_stderr_and_journal_stream();
+    #[cfg(not(target_os = "linux"))]
+    let stderr_probe = (std::io::IsTerminal::is_terminal(&std::io::stderr()), false);
+    #[cfg(target_os = "linux")]
+    let (stderr_is_tty_or_pipe, journal_stream_matches_stderr) = (
+        stderr_probe.stderr_is_tty_or_pipe,
+        stderr_probe.journal_stream_matches_stderr,
+    );
+    #[cfg(not(target_os = "linux"))]
+    let (stderr_is_tty_or_pipe, journal_stream_matches_stderr) = stderr_probe;
 
-    let sinks = resolve_sinks(app.kind, &log_cfg, env_sinks.as_deref(), test_log_env);
+    let probe_journald = wants_journald_probe(
+        app.kind,
+        &log_cfg,
+        env_sinks.as_deref(),
+        journal_stream_matches_stderr,
+    );
+
     let initial_targets = build_targets(&log_cfg, env_filter.as_ref(), None);
     let initial_max = max_log_level(&initial_targets);
-
     let (filter_layer, filter_handle) = reload::Layer::new(initial_targets);
+
+    let mut journald_probe_error: Option<String> = None;
+    #[cfg(feature = "file-sink")]
+    let mut file_flush_handle: Option<crate::file_sink::FileFlushHandle> = None;
+
+    #[cfg(any(debug_assertions, feature = "error-trace"))]
+    let base = tracing_subscriber::registry()
+        .with(filter_layer)
+        .with(tracing_error::ErrorLayer::default());
+    #[cfg(not(any(debug_assertions, feature = "error-trace")))]
+    let base = tracing_subscriber::registry().with(filter_layer);
+
+    #[cfg(target_os = "linux")]
+    let journald_layer = if probe_journald {
+        match crate::log_linux::build_production_journald_layer(app.name) {
+            Ok(layer) => Some(layer),
+            Err(err) => {
+                journald_probe_error = Some(err.to_string());
+                None
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let journald_layer: Option<tracing_subscriber::layer::Identity> = {
+        if probe_journald {
+            journald_probe_error = Some("journald is only supported on Linux".to_owned());
+        }
+        None
+    };
+
+    #[cfg(feature = "file-sink")]
+    let mut sinks = resolve_sinks(
+        app.kind,
+        &log_cfg,
+        env_sinks.as_deref(),
+        test_log_env,
+        SinkProbe {
+            stderr_is_tty_or_pipe,
+            journal_stream_matches_stderr,
+            journald_available: journald_layer.is_some(),
+            file_sink_compiled: true,
+        },
+    );
+    #[cfg(not(feature = "file-sink"))]
+    let sinks = resolve_sinks(
+        app.kind,
+        &log_cfg,
+        env_sinks.as_deref(),
+        test_log_env,
+        SinkProbe {
+            stderr_is_tty_or_pipe,
+            journal_stream_matches_stderr,
+            journald_available: journald_layer.is_some(),
+            file_sink_compiled: false,
+        },
+    );
+
+    #[cfg(feature = "file-sink")]
+    let (file_layer, file_sink_error, file_sink_non_blocking) = if sinks.file {
+        match crate::file_sink::build_file_sink(app.name, app.kind, &log_cfg) {
+            Ok(built) => {
+                file_flush_handle = Some(built.flush);
+                (Some(built.layer), None, built.non_blocking)
+            }
+            Err(err) => {
+                sinks.file = false;
+                sinks.active_names.retain(|&n| n != "file");
+                (None, Some(err.to_string()), false)
+            }
+        }
+    } else {
+        (None, None, false)
+    };
+    #[cfg(not(feature = "file-sink"))]
+    let (file_layer, file_sink_error, file_sink_non_blocking): (
+        Option<tracing_subscriber::layer::Identity>,
+        Option<String>,
+        bool,
+    ) = (None, None, false);
+
     let test_capture = if sinks.test_capture {
         Some(TestCaptureLayer::default())
     } else {
         None
     };
-
-    #[cfg(any(debug_assertions, feature = "error-trace"))]
-    let (subscriber, fmt_handle) = {
-        let base = tracing_subscriber::registry()
-            .with(filter_layer)
-            .with(tracing_error::ErrorLayer::default());
-        let (fmt_layer, fmt_handle) = reload::Layer::new(build_fmt_layer(&log_cfg, sinks.stderr));
-        (base.with(fmt_layer).with(test_capture.clone()), fmt_handle)
-    };
-
-    #[cfg(not(any(debug_assertions, feature = "error-trace")))]
-    let (subscriber, fmt_handle) = {
-        let base = tracing_subscriber::registry().with(filter_layer);
-        let (fmt_layer, fmt_handle) = reload::Layer::new(build_fmt_layer(&log_cfg, sinks.stderr));
-        (base.with(fmt_layer).with(test_capture.clone()), fmt_handle)
-    };
+    let (fmt_layer, fmt_handle) = reload::Layer::new(build_fmt_layer(&log_cfg, sinks.stderr));
+    let subscriber = base
+        .with(fmt_layer)
+        .with(journald_layer)
+        .with(file_layer)
+        .with(test_capture.clone());
 
     if let Err(err) = subscriber.try_init() {
         return Err(InitError::Subscriber {
@@ -333,6 +383,16 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
             eprintln!("ouro-runtime: ignoring malformed OURO_LOG={val:?}: {err_msg}");
         }
     }
+    if let Some(val) = bad_ouro_log_sinks
+        && let Some(_log_guard) = RuntimeLogGuard::try_enter()
+    {
+        tracing::warn!(
+            source = "env",
+            env = "OURO_LOG_SINKS",
+            text = %val,
+            "malformed or empty OURO_LOG_SINKS ignored; falling back to configured sinks"
+        );
+    }
     if let Some(val) = bad_ouro_multicore
         && let Some(_log_guard) = RuntimeLogGuard::try_enter()
     {
@@ -342,13 +402,41 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
             "invalid OURO_MULTICORE ignored (expected 0 or 1)"
         );
     }
-    if !sinks.unimplemented.is_empty()
+    #[cfg(feature = "file-sink")]
+    if let Some(flush) = file_flush_handle {
+        crate::file_sink::register_process_file_flush(flush);
+    }
+    if let Some(reason) = sinks.journald_fallback_reason
         && let Some(_log_guard) = RuntimeLogGuard::try_enter()
     {
         tracing::warn!(
-            unimplemented_sinks = ?sinks.unimplemented,
-            fell_back_to_stderr = sinks.fell_back_to_stderr,
-            "requested log sink(s) not implemented in Slice 1a"
+            reason,
+            error = ?journald_probe_error,
+            active_sinks = ?sinks.active_names,
+            "journald socket unavailable; fell back to alternate sink"
+        );
+    }
+    if sinks.file_sink_feature_missing
+        && let Some(_log_guard) = RuntimeLogGuard::try_enter()
+    {
+        tracing::warn!(
+            feature = "file-sink",
+            "file log sink requested but binary was built without feature `file-sink`"
+        );
+    }
+    if let Some(err_msg) = file_sink_error
+        && let Some(_log_guard) = RuntimeLogGuard::try_enter()
+    {
+        tracing::warn!(
+            error = %err_msg,
+            active_sinks = ?sinks.active_names,
+            "file log sink unavailable; dropped file sink and kept remaining sinks"
+        );
+    }
+    if file_sink_non_blocking && let Some(_log_guard) = RuntimeLogGuard::try_enter() {
+        tracing::info!(
+            thread = "tracing-appender",
+            "non-blocking file sink writer thread enabled"
         );
     }
     if !ignored_sys_daemon_env.is_empty()
@@ -393,40 +481,6 @@ pub fn init(app: AppInfo) -> Result<Runtime, InitError> {
         fmt_reload,
         _test_capture: test_capture,
     })
-}
-
-fn install_panic_hook() {
-    let prev = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        if let Some(_guard) = PanicHookGuard::try_enter()
-            && let Some(_log_guard) = RuntimeLogGuard::try_enter()
-        {
-            let thread = std::thread::current();
-            let thread_name = thread.name().unwrap_or("<unnamed>");
-            let location = info
-                .location()
-                .map_or_else(|| "<unknown>".to_owned(), ToString::to_string);
-            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
-                (*s).to_owned()
-            } else if let Some(s) = info.payload().downcast_ref::<String>() {
-                s.clone()
-            } else {
-                "<non-string panic payload>".to_owned()
-            };
-            drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || {
-                    tracing::error!(
-                        target: "panic",
-                        thread = thread_name,
-                        location = %location,
-                        payload = %payload,
-                        "panic captured"
-                    );
-                },
-            )));
-        }
-        prev(info);
-    }));
 }
 
 impl Runtime {
@@ -677,6 +731,9 @@ impl Runtime {
     /// joining, and returns `ShutdownReport { timed_out: true, live_jobs >= 1 }`.
     #[track_caller]
     pub fn shutdown(self) -> ShutdownReport {
-        exec_state::shutdown_process(Location::caller())
+        let report = exec_state::shutdown_process(Location::caller());
+        #[cfg(feature = "file-sink")]
+        crate::file_sink::flush_process_file_sink();
+        report
     }
 }

@@ -1,5 +1,5 @@
-//! M1 regression tests: malformed OURO_LOG/OURO_MULTICORE, unimplemented Slice 4 sinks fallback,
-//! SystemDaemon ignored OURO_* debug log, sinks on "runtime initialised", and Tui zero-stderr.
+//! Regression tests: malformed OURO_LOG/OURO_MULTICORE, Slice 4 sink resolution & feature-off
+//! warnings, SystemDaemon ignored OURO_* rules, sinks on "runtime initialised", and Tui zero-stderr.
 
 use ouro_runtime::{AppInfo, AppKind, init};
 
@@ -7,8 +7,7 @@ use ouro_runtime::{AppInfo, AppKind, init};
 fn env_precedence_warnings_sinks_and_tui_zero_stderr() {
     if let Ok(mode) = std::env::var("OURO_M1_MODE") {
         let kind = match mode.as_str() {
-            "cli_bad_env" => AppKind::Cli,
-            "sinks_fallback" => AppKind::Cli,
+            "cli_bad_env" | "sinks_stderr_file" => AppKind::Cli,
             "sys_daemon" => AppKind::SystemDaemon,
             "tui_silent" => AppKind::Tui,
             other => panic!("unknown mode {other}"),
@@ -19,6 +18,21 @@ fn env_precedence_warnings_sinks_and_tui_zero_stderr() {
             kind,
         })
         .expect("init");
+        if kind == AppKind::SystemDaemon {
+            let expected = match ouro_runtime::LogConfig::default().level() {
+                ouro_runtime::Level::Error => log::LevelFilter::Error,
+                ouro_runtime::Level::Warn => log::LevelFilter::Warn,
+                ouro_runtime::Level::Info => log::LevelFilter::Info,
+                ouro_runtime::Level::Debug => log::LevelFilter::Debug,
+                ouro_runtime::Level::Trace => log::LevelFilter::Trace,
+            };
+            assert_eq!(
+                log::max_level(),
+                expected,
+                "SystemDaemon must ignore OURO_LOG level override"
+            );
+        }
+        tracing::error!("probe error event");
         tracing::info!("probe info event");
         let _report = rt.shutdown();
         return;
@@ -53,41 +67,63 @@ fn env_precedence_warnings_sinks_and_tui_zero_stderr() {
         "expected sinks field on runtime initialised:\n{stderr}"
     );
 
-    // 2. Unimplemented Slice 4 sinks (journald,file) -> fallback to stderr + warn
+    // 2. CLI with explicit OURO_LOG_SINKS=stderr,file keeps stderr even if file-sink is off or unwritable
     let out = std::process::Command::new(&exe)
-        .env("OURO_M1_MODE", "sinks_fallback")
-        .env("OURO_LOG_SINKS", "journald,file")
+        .env("OURO_M1_MODE", "sinks_stderr_file")
+        .env("OURO_LOG_SINKS", "stderr,file")
+        .env("XDG_STATE_HOME", "/dev/null/cannot-create")
         .arg("--exact")
         .arg("env_precedence_warnings_sinks_and_tui_zero_stderr")
         .output()
-        .expect("spawn sinks_fallback");
+        .expect("spawn sinks_stderr_file");
     assert!(out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("journald") && stderr.contains("runtime initialised"),
-        "expected stderr fallback and unimplemented sink warning:\n{stderr}"
+        stderr.contains("runtime initialised") && stderr.contains("probe info event"),
+        "expected stderr sink preserved when file sink is unavailable:\n{stderr}"
     );
 
-    // 3. SystemDaemon ignores OURO_* and emits debug log of ignored names
-    let out = std::process::Command::new(&exe)
-        .env("OURO_M1_MODE", "sys_daemon")
-        .env("OURO_LOG", "error")
-        .env("OURO_MULTICORE", "1")
-        .arg("--exact")
-        .arg("env_precedence_warnings_sinks_and_tui_zero_stderr")
-        .output()
-        .expect("spawn sys_daemon");
-    assert!(out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("probe info event") && stderr.contains("multicore=false"),
-        "SystemDaemon must ignore OURO_LOG=error and OURO_MULTICORE=1:\n{stderr}"
-    );
-    #[cfg(debug_assertions)]
-    assert!(
-        stderr.contains("OURO_LOG") && stderr.contains("OURO_MULTICORE"),
-        "expected SystemDaemon debug log of ignored OURO_* names in debug build:\n{stderr}"
-    );
+    // 3a. SystemDaemon ignores OURO_LOG=trace, OURO_LOG_SINKS=stderr, OURO_MULTICORE=1
+    for level in ["trace", "error"] {
+        let out = std::process::Command::new(&exe)
+            .env("OURO_M1_MODE", "sys_daemon")
+            .env("OURO_LOG", level)
+            .env("OURO_LOG_SINKS", "stderr")
+            .env("OURO_MULTICORE", "1")
+            .arg("--exact")
+            .arg("env_precedence_warnings_sinks_and_tui_zero_stderr")
+            .output()
+            .expect("spawn sys_daemon");
+        assert!(
+            out.status.success(),
+            "sys_daemon failed for OURO_LOG={level}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "SystemDaemon must ignore OURO_LOG_SINKS=stderr (OURO_LOG={level}), got:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 3b. Malformed or empty OURO_LOG_SINKS warns and falls back to configured sinks
+    for bad_sinks in ["", "bogus,nope"] {
+        let out = std::process::Command::new(&exe)
+            .env("OURO_M1_MODE", "cli_bad_env")
+            .env("OURO_LOG_SINKS", bad_sinks)
+            .arg("--exact")
+            .arg("env_precedence_warnings_sinks_and_tui_zero_stderr")
+            .output()
+            .expect("spawn bad_sinks");
+        assert!(out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("OURO_LOG_SINKS")
+                && stderr.contains("runtime initialised")
+                && stderr.contains("probe info event"),
+            "expected warning and fallback stderr for OURO_LOG_SINKS={bad_sinks:?}:\n{stderr}"
+        );
+    }
 
     // 4. Tui emits zero bytes to stderr even with OURO_LOG_SINKS=stderr
     let out = std::process::Command::new(&exe)

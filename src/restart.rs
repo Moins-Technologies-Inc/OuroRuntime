@@ -56,6 +56,8 @@ fn bounded_log_and_flush(reason: &'static str, code: i32, msg: &'static str) -> 
                 ));
             }
             drop(std::io::stderr().flush());
+            #[cfg(feature = "file-sink")]
+            crate::file_sink::flush_process_file_sink();
             let (lock, cv) = &*pair_worker;
             let mut done = lock
                 .lock()

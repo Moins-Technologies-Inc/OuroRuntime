@@ -1,4 +1,5 @@
-//! Tracing subscriber construction, `Targets` filtering, hot format reload, and `TestCaptureLayer`.
+//! Tracing subscriber construction, `Targets` filtering, hot format reload, `auto` sink
+//! selection matrix (CORE-010 Slice 4), and `TestCaptureLayer`.
 
 use std::io::IsTerminal;
 use std::str::FromStr;
@@ -18,27 +19,88 @@ use crate::runtime::AppKind;
 
 pub(crate) type BoxedFmtLayer<S> = Box<dyn Layer<S> + Send + Sync>;
 
-/// Resolved sink selection for Slice 1a (stderr + test-capture; journald/file land in Slice 4).
+/// Probed environment facts fed into [`resolve_sinks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SinkProbe {
+    /// Whether stderr is a TTY, pipe, or regular file (not a journald socket / `/dev/null`).
+    pub(crate) stderr_is_tty_or_pipe: bool,
+    /// Whether `JOURNAL_STREAM` matches stderr's `(dev, ino)`.
+    pub(crate) journal_stream_matches_stderr: bool,
+    /// Whether the journald socket probe succeeded.
+    pub(crate) journald_available: bool,
+    /// Whether the crate was compiled with `feature = "file-sink"`.
+    pub(crate) file_sink_compiled: bool,
+}
+
+/// Resolved sink selection across all 6 [`AppKind`] variants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedSinks {
     pub(crate) stderr: bool,
+    pub(crate) journald: bool,
+    pub(crate) file: bool,
     pub(crate) test_capture: bool,
     pub(crate) active_names: Vec<&'static str>,
-    pub(crate) unimplemented: Vec<&'static str>,
-    pub(crate) fell_back_to_stderr: bool,
+    pub(crate) journald_fallback_reason: Option<&'static str>,
+    pub(crate) file_sink_feature_missing: bool,
 }
 
-fn push_unique(vec: &mut Vec<&'static str>, item: &'static str) {
-    if !vec.contains(&item) {
-        vec.push(item);
+/// Parse a comma-separated `OURO_LOG_SINKS` value into valid [`SinkKind`] tokens.
+///
+/// Returns `None` when empty or when no valid sink tokens are present.
+pub(crate) fn parse_env_sinks(raw: &str) -> Option<Vec<SinkKind>> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let token = part.trim();
+        if token.eq_ignore_ascii_case("auto") {
+            out.push(SinkKind::Auto);
+        } else if token.eq_ignore_ascii_case("stderr") {
+            out.push(SinkKind::Stderr);
+        } else if token.eq_ignore_ascii_case("journald") {
+            out.push(SinkKind::Journald);
+        } else if token.eq_ignore_ascii_case("file") {
+            out.push(SinkKind::File);
+        }
     }
+    if out.is_empty() { None } else { Some(out) }
 }
 
+fn parse_requested_sinks(cfg: &LogConfig, env_sinks: Option<&str>) -> Vec<SinkKind> {
+    env_sinks
+        .and_then(parse_env_sinks)
+        .unwrap_or_else(|| cfg.sinks().0.clone())
+}
+
+/// Return `true` if `init` needs to probe the journald socket for this configuration.
+pub(crate) fn wants_journald_probe(
+    kind: AppKind,
+    cfg: &LogConfig,
+    env_sinks: Option<&str>,
+    journal_stream_matches_stderr: bool,
+) -> bool {
+    if kind == AppKind::Test {
+        return false;
+    }
+    for sink in parse_requested_sinks(cfg, env_sinks) {
+        match sink {
+            SinkKind::Journald => return true,
+            SinkKind::Auto => match kind {
+                AppKind::Tui | AppKind::UserDaemon | AppKind::SystemDaemon => return true,
+                AppKind::Gui | AppKind::Cli if journal_stream_matches_stderr => return true,
+                AppKind::Gui | AppKind::Cli | AppKind::Test => {}
+            },
+            SinkKind::Stderr | SinkKind::File => {}
+        }
+    }
+    false
+}
+
+/// Resolve the active sink set for all 6 [`AppKind`] variants and fallback paths.
 pub(crate) fn resolve_sinks(
     kind: AppKind,
     cfg: &LogConfig,
     env_sinks: Option<&str>,
     test_log_env: bool,
+    probe: SinkProbe,
 ) -> ResolvedSinks {
     if kind == AppKind::Test {
         let mut active_names = vec!["test_capture"];
@@ -47,82 +109,111 @@ pub(crate) fn resolve_sinks(
         }
         return ResolvedSinks {
             stderr: test_log_env,
+            journald: false,
+            file: false,
             test_capture: true,
             active_names,
-            unimplemented: Vec::new(),
-            fell_back_to_stderr: false,
-        };
-    }
-    if kind == AppKind::Tui {
-        return ResolvedSinks {
-            stderr: false,
-            test_capture: false,
-            active_names: Vec::new(),
-            unimplemented: Vec::new(),
-            fell_back_to_stderr: false,
+            journald_fallback_reason: None,
+            file_sink_feature_missing: false,
         };
     }
 
+    let requested = parse_requested_sinks(cfg, env_sinks);
     let mut stderr = false;
-    let mut unimplemented = Vec::new();
+    let mut journald = false;
+    let mut file = false;
+    let mut journald_fallback_reason: Option<&'static str> = None;
+    let mut file_sink_feature_missing = false;
 
-    if let Some(raw) = env_sinks {
-        for part in raw.split(',') {
-            let token = part.trim();
-            if token.eq_ignore_ascii_case("stderr") {
-                stderr = true;
-            } else if token.eq_ignore_ascii_case("auto") {
-                if matches!(kind, AppKind::Gui | AppKind::Cli) {
-                    stderr = true;
-                } else {
-                    push_unique(&mut unimplemented, "journald");
-                }
-            } else if token.eq_ignore_ascii_case("journald") {
-                push_unique(&mut unimplemented, "journald");
-            } else if token.eq_ignore_ascii_case("file") {
-                push_unique(&mut unimplemented, "file");
-            }
-        }
-    } else {
-        for sink in &cfg.sinks().0 {
-            match sink {
-                SinkKind::Auto => {
-                    if matches!(kind, AppKind::Gui | AppKind::Cli) {
+    for sink in requested {
+        match sink {
+            SinkKind::Auto => match kind {
+                AppKind::Gui | AppKind::Cli => {
+                    if probe.stderr_is_tty_or_pipe {
                         stderr = true;
-                    } else {
-                        push_unique(&mut unimplemented, "journald");
+                    }
+                    if probe.journal_stream_matches_stderr {
+                        if probe.journald_available {
+                            journald = true;
+                        } else {
+                            stderr = true;
+                            journald_fallback_reason = Some("socket_unavailable");
+                        }
                     }
                 }
-                SinkKind::Stderr => {
+                AppKind::Tui | AppKind::UserDaemon | AppKind::SystemDaemon => {
+                    if probe.journald_available {
+                        journald = true;
+                    } else {
+                        journald_fallback_reason = Some("socket_unavailable");
+                        if probe.file_sink_compiled {
+                            file = true;
+                        } else {
+                            file_sink_feature_missing = true;
+                        }
+                    }
+                }
+                AppKind::Test => {}
+            },
+            SinkKind::Stderr => {
+                // TUI must never write to stderr, even if explicitly configured.
+                if kind != AppKind::Tui {
                     stderr = true;
                 }
-                SinkKind::Journald => {
-                    push_unique(&mut unimplemented, "journald");
+            }
+            SinkKind::Journald => {
+                if probe.journald_available {
+                    journald = true;
+                } else {
+                    journald_fallback_reason = Some("socket_unavailable");
+                    match kind {
+                        AppKind::Gui | AppKind::Cli => {
+                            stderr = true;
+                        }
+                        AppKind::Tui | AppKind::UserDaemon | AppKind::SystemDaemon => {
+                            if probe.file_sink_compiled {
+                                file = true;
+                            } else {
+                                file_sink_feature_missing = true;
+                            }
+                        }
+                        AppKind::Test => {}
+                    }
                 }
-                SinkKind::File => {
-                    push_unique(&mut unimplemented, "file");
+            }
+            SinkKind::File => {
+                if probe.file_sink_compiled {
+                    file = true;
+                } else {
+                    file_sink_feature_missing = true;
                 }
             }
         }
     }
 
-    let mut fell_back_to_stderr = false;
-    if !stderr && !unimplemented.is_empty() {
-        stderr = true;
-        fell_back_to_stderr = true;
+    if kind == AppKind::Tui {
+        stderr = false;
     }
 
     let mut active_names = Vec::new();
     if stderr {
         active_names.push("stderr");
     }
+    if journald {
+        active_names.push("journald");
+    }
+    if file {
+        active_names.push("file");
+    }
 
     ResolvedSinks {
         stderr,
+        journald,
+        file,
         test_capture: false,
         active_names,
-        unimplemented,
-        fell_back_to_stderr,
+        journald_fallback_reason,
+        file_sink_feature_missing,
     }
 }
 
@@ -187,7 +278,7 @@ pub(crate) fn max_log_level(targets: &Targets) -> log::LevelFilter {
     }
 }
 
-fn map_span_events(ev: SpanEvents) -> FmtSpan {
+pub(crate) fn map_span_events(ev: SpanEvents) -> FmtSpan {
     match ev {
         SpanEvents::None => FmtSpan::NONE,
         SpanEvents::New => FmtSpan::NEW,
@@ -296,33 +387,147 @@ mod tests {
     use crate::config::{Level, Sinks, TargetMap};
     use std::collections::BTreeMap;
 
+    const PROBE_STDERR_AND_JOURNAL: SinkProbe = SinkProbe {
+        stderr_is_tty_or_pipe: true,
+        journal_stream_matches_stderr: false,
+        journald_available: true,
+        file_sink_compiled: true,
+    };
+
+    const PROBE_STREAM_MATCH: SinkProbe = SinkProbe {
+        stderr_is_tty_or_pipe: true,
+        journal_stream_matches_stderr: true,
+        journald_available: true,
+        file_sink_compiled: true,
+    };
+
+    const PROBE_NO_JOURNALD: SinkProbe = SinkProbe {
+        stderr_is_tty_or_pipe: true,
+        journal_stream_matches_stderr: false,
+        journald_available: false,
+        file_sink_compiled: true,
+    };
+
+    const PROBE_NO_JOURNALD_NO_FILE: SinkProbe = SinkProbe {
+        stderr_is_tty_or_pipe: true,
+        journal_stream_matches_stderr: false,
+        journald_available: false,
+        file_sink_compiled: false,
+    };
+
     #[test]
-    fn auto_sink_matrix_matches_app_kind() {
+    fn auto_sink_matrix_all_six_app_kinds() {
         let cfg = LogConfig::default();
-        let gui = resolve_sinks(AppKind::Gui, &cfg, None, false);
-        assert!(gui.stderr && !gui.test_capture && !gui.fell_back_to_stderr);
-        let cli = resolve_sinks(AppKind::Cli, &cfg, None, false);
-        assert!(cli.stderr && !cli.test_capture && !cli.fell_back_to_stderr);
-        let tui = resolve_sinks(AppKind::Tui, &cfg, None, false);
-        assert!(!tui.stderr && !tui.test_capture && tui.active_names.is_empty());
-        let test_quiet = resolve_sinks(AppKind::Test, &cfg, None, false);
-        assert!(!test_quiet.stderr && test_quiet.test_capture);
-        let test_loud = resolve_sinks(AppKind::Test, &cfg, None, true);
-        assert!(test_loud.stderr && test_loud.test_capture);
-        let daemon = resolve_sinks(AppKind::UserDaemon, &cfg, None, false);
-        assert!(daemon.stderr && daemon.fell_back_to_stderr);
-        assert_eq!(daemon.unimplemented, vec!["journald"]);
+
+        for kind in [AppKind::Gui, AppKind::Cli] {
+            let tty_only = resolve_sinks(kind, &cfg, None, false, PROBE_STDERR_AND_JOURNAL);
+            assert!(tty_only.stderr && !tty_only.journald && !tty_only.file);
+            assert_eq!(tty_only.active_names, vec!["stderr"]);
+
+            let with_js = resolve_sinks(kind, &cfg, None, false, PROBE_STREAM_MATCH);
+            assert!(with_js.stderr && with_js.journald && !with_js.file);
+            assert_eq!(with_js.active_names, vec!["stderr", "journald"]);
+
+            let js_only_probe = SinkProbe {
+                stderr_is_tty_or_pipe: false,
+                journal_stream_matches_stderr: true,
+                journald_available: true,
+                file_sink_compiled: true,
+            };
+            let js_only = resolve_sinks(kind, &cfg, None, false, js_only_probe);
+            assert!(!js_only.stderr && js_only.journald && !js_only.file);
+
+            let js_fallback_probe = SinkProbe {
+                stderr_is_tty_or_pipe: false,
+                journal_stream_matches_stderr: true,
+                journald_available: false,
+                file_sink_compiled: true,
+            };
+            let js_fb = resolve_sinks(kind, &cfg, None, false, js_fallback_probe);
+            assert!(js_fb.stderr && !js_fb.journald);
+            assert_eq!(js_fb.journald_fallback_reason, Some("socket_unavailable"));
+        }
+
+        let tui_j = resolve_sinks(AppKind::Tui, &cfg, None, false, PROBE_STDERR_AND_JOURNAL);
+        assert!(!tui_j.stderr && tui_j.journald && !tui_j.file);
+        assert_eq!(tui_j.active_names, vec!["journald"]);
+
+        let tui_f = resolve_sinks(AppKind::Tui, &cfg, None, false, PROBE_NO_JOURNALD);
+        assert!(!tui_f.stderr && !tui_f.journald && tui_f.file);
+        assert_eq!(tui_f.journald_fallback_reason, Some("socket_unavailable"));
+
+        let tui_forced_stderr =
+            resolve_sinks(AppKind::Tui, &cfg, Some("stderr"), false, PROBE_NO_JOURNALD);
+        assert!(!tui_forced_stderr.stderr, "Tui must never enable stderr");
+
+        for kind in [AppKind::UserDaemon, AppKind::SystemDaemon] {
+            let d_j = resolve_sinks(kind, &cfg, None, false, PROBE_STDERR_AND_JOURNAL);
+            assert!(!d_j.stderr && d_j.journald && !d_j.file);
+
+            let d_f = resolve_sinks(kind, &cfg, None, false, PROBE_NO_JOURNALD);
+            assert!(!d_f.stderr && !d_f.journald && d_f.file);
+            assert_eq!(d_f.journald_fallback_reason, Some("socket_unavailable"));
+
+            let d_nofeat = resolve_sinks(kind, &cfg, None, false, PROBE_NO_JOURNALD_NO_FILE);
+            assert!(!d_nofeat.stderr && !d_nofeat.journald && !d_nofeat.file);
+            assert!(d_nofeat.file_sink_feature_missing);
+        }
+
+        let test_quiet = resolve_sinks(AppKind::Test, &cfg, None, false, PROBE_STDERR_AND_JOURNAL);
+        assert!(!test_quiet.stderr && test_quiet.test_capture && !test_quiet.journald);
+        let test_loud = resolve_sinks(AppKind::Test, &cfg, None, true, PROBE_STDERR_AND_JOURNAL);
+        assert!(test_loud.stderr && test_loud.test_capture && !test_loud.journald);
     }
 
     #[test]
-    fn env_sinks_override_works() {
+    fn env_sinks_override_and_fallbacks_work() {
         let cfg = LogConfig::default();
-        let res = resolve_sinks(AppKind::UserDaemon, &cfg, Some("stderr"), false);
-        assert!(res.stderr && !res.test_capture && !res.fell_back_to_stderr);
+        let res = resolve_sinks(
+            AppKind::UserDaemon,
+            &cfg,
+            Some("stderr"),
+            false,
+            PROBE_STDERR_AND_JOURNAL,
+        );
+        assert!(res.stderr && !res.journald && !res.file);
 
-        let fallback = resolve_sinks(AppKind::Cli, &cfg, Some("journald,file"), false);
-        assert!(fallback.stderr && fallback.fell_back_to_stderr);
-        assert_eq!(fallback.unimplemented, vec!["journald", "file"]);
+        let cli_fb = resolve_sinks(
+            AppKind::Cli,
+            &cfg,
+            Some("journald"),
+            false,
+            PROBE_NO_JOURNALD,
+        );
+        assert!(cli_fb.stderr && !cli_fb.journald);
+        assert_eq!(cli_fb.journald_fallback_reason, Some("socket_unavailable"));
+
+        let both = resolve_sinks(
+            AppKind::Cli,
+            &cfg,
+            Some("stderr,file"),
+            false,
+            PROBE_STDERR_AND_JOURNAL,
+        );
+        assert!(both.stderr && both.file && !both.journald);
+
+        assert!(parse_env_sinks("").is_none());
+        assert!(parse_env_sinks(" , bogus , nope ").is_none());
+        let empty_fb = resolve_sinks(
+            AppKind::Cli,
+            &cfg,
+            Some(""),
+            false,
+            PROBE_STDERR_AND_JOURNAL,
+        );
+        assert!(empty_fb.stderr && !empty_fb.journald && !empty_fb.file);
+        let bogus_fb = resolve_sinks(
+            AppKind::Cli,
+            &cfg,
+            Some("bogus"),
+            false,
+            PROBE_STDERR_AND_JOURNAL,
+        );
+        assert!(bogus_fb.stderr && !bogus_fb.journald && !bogus_fb.file);
 
         let mut cfg2 = LogConfig::default();
         let _ = Sinks(vec![SinkKind::Stderr]);
